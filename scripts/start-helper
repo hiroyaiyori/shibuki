@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+
+root = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(root / 'devkit'))
+from cli import STATE
+from cmux_api import Cmux
+
+app = Path.home() / 'Applications/shibuki DevKit.app'
+binary = str(app / 'Contents/MacOS/DevKit')
+api = Cmux()
+local = None
+if any((STATE / 'container-clicks').glob('*.json')):
+    mode = json.loads(subprocess.check_output([api.binary, 'socket-status', '--json'], text=True))
+    if mode.get('effective_mode') == 'cmuxOnly':
+        # The helper must stay a descendant of cmux. LaunchServices starts apps under launchd.
+        tree = api.tree()
+        caller = os.environ.get('CMUX_WORKSPACE_ID', '').lower()
+        for window in tree['windows']:
+            workspaces = api.call('list-workspaces', '--window', window['id'])['workspaces']
+            local = next((ws['id'] for ws in workspaces if ws['id'].lower() == caller and not (ws.get('remote') or {}).get('enabled')), None)
+            if local:
+                break
+        if not local:
+            sys.exit('DevKit の起動は shibuki の Mac ローカルターミナルから実行してください。')
+subprocess.run([binary, '--stop-running'], check=True)
+if local:
+    command = ['env', '-u', 'CMUX_WORKSPACE_ID', '-u', 'CMUX_SURFACE_ID', '-u', 'CMUX_TAB_ID', '-u', 'CMUX_PANE_ID',
+               'CMUX_DEVKIT_CLI=' + api.binary]
+    if os.environ.get('CMUX_SOCKET_PATH'):
+        command.append('CMUX_SOCKET_PATH=' + os.environ['CMUX_SOCKET_PATH'])
+    command.append(binary)
+    api.call('new-surface', '--workspace', local, '--type', 'terminal', '--focus', 'false', '--command', 'exec ' + shlex.join(command))
+else:
+    subprocess.run(['open', '-g', str(app)], check=True)

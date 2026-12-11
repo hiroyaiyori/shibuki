@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+src=$(cd "$(dirname "$0")" && pwd)
+dest=${1:?destination}
+mkdir -p "$dest"
+for arch in aarch64 x86_64; do
+  "${ZIG:-zig}" cc -target "$arch-linux-musl" -D_FILE_OFFSET_BITS=64 -std=c11 -Os -static -s -Wall -Wextra -Werror "$src/nmux-guest.c" -o "$dest/nmux-guest-linux-$arch"
+done

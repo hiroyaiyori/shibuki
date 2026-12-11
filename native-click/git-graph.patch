@@ -1,0 +1,49 @@
+--- a/Sources/CmuxConfigActionDefinition.swift
++++ b/Sources/CmuxConfigActionDefinition.swift
+@@ -117,6 +117,10 @@
+         case "command":
+             let command = try Self.requiredTrimmedString(forKey: .command, in: container)
+             action = .command(command)
++            if !container.contains(.shortcut), terminalCommandTarget == .newTabInCurrentPane,
++               DevKitGitGraph.isManagedAction(id: decoder.codingPath.last?.stringValue, command: command) {
++                shortcut = StoredShortcut(key: "g", command: true, shift: false, option: false, control: false)
++            }
+         case "agent":
+             let agent = try container.decode(CmuxConfigAgentKind.self, forKey: .agent)
+             let args = try Self.trimmedString(forKey: .args, in: container, allowBlankAsNil: true)
+--- a/Sources/CmuxConfigExecutor.swift
++++ b/Sources/CmuxConfigExecutor.swift
+@@ -78,6 +78,15 @@
+         presentingWindow: NSWindow? = nil,
+         onExecuted: (() -> Void)? = nil
+     ) -> Bool {
++        if DevKitGitGraph.isManagedAction(id: action.id, command: action.terminalCommand),
++           action.terminalCommandTarget == .newTabInCurrentPane, action.confirm != true,
++           CmuxSettingActionTrust.allowsSettingAction(actionSourcePath: action.actionSourcePath, globalConfigPath: globalConfigPath),
++           let workspace = tabManager.selectedWorkspace {
++            DevKitGitGraph.open(workspace: workspace, window: presentingWindow)
++            onExecuted?()
++            return true
++        }
++
+         if case .setting(let change) = action.action {
+             let didStart = CmuxSettingActionRunner.run(
+                 change,
+--- a/Sources/AppDelegate.swift
++++ b/Sources/AppDelegate.swift
+@@ -15708,6 +15708,15 @@
+             actions: configuredCmuxShortcutActions,
+             context: configuredCmuxShortcutContext
+         ) {
++            return true
++        }
++
++        // A configured graph action owns its shortcut, including an explicit disable.
++        if let context = configuredCmuxShortcutContext,
++           matchConfiguredShortcut(event: event, shortcut: StoredShortcut(key: "g", command: true, shift: false, option: false, control: false)),
++           context.cmuxConfigStore?.resolvedAction(id: "cmux-devkit.graph") == nil,
++           let workspace = context.tabManager.selectedWorkspace {
++            DevKitGitGraph.open(workspace: workspace, window: mainWindowForShortcutEvent(event))
+             return true
+         }
+ 

@@ -1,0 +1,61 @@
+name: Verify macOS release
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to verify
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: macos-15
+    timeout-minutes: 15
+    env:
+      RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          persist-credentials: false
+      - name: Download and launch the public preview
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG"
+          curl -fsSL --retry 3 -O "$url/shibuki-mac-arm64.zip"
+          curl -fsSL --retry 3 -O "$url/shibuki-mac-arm64.sha256"
+          shasum -a 256 -c shibuki-mac-arm64.sha256
+          ditto -x -k shibuki-mac-arm64.zip .
+          codesign --verify --deep --strict shibuki.app
+          shibuki.app/Contents/Resources/bin/sbk --version
+          socket=$(plutil -extract LSEnvironment.CMUX_SOCKET_PATH raw -o - shibuki.app/Contents/Info.plist)
+          open -n shibuki.app
+          for attempt in {1..60}; do
+            if [[ -S "$socket" ]]; then exit 0; fi
+            sleep 1
+          done
+          echo "The application did not start its control socket." >&2
+          exit 1
+      - uses: actions/checkout@v4
+        with:
+          repository: manaflow-ai/cmux
+          ref: 12023d89feb5425c766ba05e8d8e4cfc176e3991
+          path: .build/cmux-12023d89feb5425c766ba05e8d8e4cfc176e3991
+          sparse-checkout: Packages/macOS/CmuxTerminalCore/Sources/CmuxTerminalCore/PathResolution
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: manaflow-ai/ghostty
+          ref: cb1ef7091cdef0b581ee2cbd83742b653253523e
+          path: .build/cmux-12023d89feb5425c766ba05e8d8e4cfc176e3991/ghostty
+          sparse-checkout: include
+          persist-credentials: false
+      - name: Run terminal, editor, and SSH integration tests
+        run: python3 -m unittest discover -s tests -q

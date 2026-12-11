@@ -1,0 +1,227 @@
+--- a/Sources/TabManager+WindowTitle.swift
++++ b/Sources/TabManager+WindowTitle.swift
+@@ -102,26 +102,26 @@
+         } ?? ""
+         let activeDirectory = activeWindowTitleDirectory(for: tab)
+         // `{activeWorkspace}` stays host-free; `{defaultTitle}` carries the host.
+-        let workspaceFallback = activeDirectory.isEmpty ? "cmux" : activeDirectory
++        let workspaceFallback = activeDirectory.isEmpty ? "shibuki" : activeDirectory
+         let resolvedTitle = template.resolved(context: WindowTitleTemplateContext(
+             defaultTitle: defaultTitle,
+             activeWorkspace: workspaceTitle.isEmpty ? (tab == nil ? defaultTitle : workspaceFallback) : workspaceTitle,
+             activeDirectory: activeDirectory,
+             windowId: windowId,
+-            appName: "cmux"
++            appName: "shibuki"
+         ))
+         let trimmedResolvedTitle = resolvedTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+         return trimmedResolvedTitle.isEmpty ? defaultTitle : trimmedResolvedTitle
+     }
+ 
+     private func defaultWindowTitle(for tab: Workspace?) -> String {
+-        guard let tab else { return "cmux" }
++        guard let tab else { return "shibuki" }
+         let windowTitle = resolvedWorkspaceWindowTitle(for: tab)
+         if !windowTitle.isEmpty { return windowTitle }
+         let trimmedDirectory = activeWindowTitleDirectory(for: tab)
+         if !trimmedDirectory.isEmpty { return tab.hostLabel.windowTitle(appendingTo: trimmedDirectory) }
+         let hostLabel = tab.hostLabel
+-        return hostLabel.isRemote && !hostLabel.label.isEmpty ? hostLabel.label : "cmux"
++        return hostLabel.isRemote && !hostLabel.label.isEmpty ? hostLabel.label : "shibuki"
+     }
+ 
+     private func activeWindowTitleDirectory(for tab: Workspace?) -> String {
+--- a/Sources/App/MenuBarExtraController.swift
++++ b/Sources/App/MenuBarExtraController.swift
+@@ -6,7 +6,7 @@
+ @MainActor
+ final class MenuBarExtraController: NSObject, NSMenuDelegate {
+     private let statusItem: NSStatusItem
+-    private let menu = NSMenu(title: "cmux")
++    private let menu = NSMenu(title: "shibuki")
+     private let notificationStore: TerminalNotificationStore
+     private let caffeineController: CaffeineController
+     private let onShowGlobalSearch: (NSStatusBarButton, (() -> Void)?) -> Void
+@@ -87,7 +87,7 @@
+             button.imagePosition = .imageOnly
+             button.imageScaling = .scaleProportionallyDown
+             button.image = MenuBarIconRenderer.makeImage(unreadCount: 0)
+-            button.toolTip = "cmux"
++            button.toolTip = "shibuki"
+         }
+ 
+         notificationMenuSnapshotCancellable = notificationStore.$notificationMenuSnapshot
+@@ -248,10 +248,10 @@
+         if let button = statusItem.button {
+             button.image = MenuBarIconRenderer.makeImage(unreadCount: displayedUnreadCount)
+             button.toolTip = displayedUnreadCount == 0
+-                ? "cmux"
++                ? "shibuki"
+                 : displayedUnreadCount == 1
+-                    ? "cmux: " + String(localized: "statusMenu.tooltip.unread.one", defaultValue: "1 unread notification")
+-                    : "cmux: " + String(localized: "statusMenu.tooltip.unread.other", defaultValue: "\(displayedUnreadCount) unread notifications")
++                    ? "shibuki: " + String(localized: "statusMenu.tooltip.unread.one", defaultValue: "1 unread notification")
++                    : "shibuki: " + String(localized: "statusMenu.tooltip.unread.other", defaultValue: "\(displayedUnreadCount) unread notifications")
+         }
+     }
+ 
+--- a/Sources/cmuxApp.swift
++++ b/Sources/cmuxApp.swift
+@@ -3421,7 +3421,7 @@
+             SidebarFooterProfileDisplayDebugChoice(rawValue: profileDisplay) == .picture
+         SidebarAccountAvatar(
+             avatarURL: nil,
+-            displayName: "cmux",
++            displayName: "shibuki",
+             email: "",
+             isSignedIn: showsProfilePicture,
+             size: showsProfilePicture
+--- a/Sources/App/About/AboutPanelView.swift
++++ b/Sources/App/About/AboutPanelView.swift
+@@ -7,8 +7,8 @@
+ 
+     @Environment(\.openURL) private var openURL
+ 
+-    private let githubURL = URL(string: "https://github.com/manaflow-ai/cmux")
+-    private let docsURL = URL(string: "https://cmux.com/docs")
++    private let githubURL = URL(string: "https://github.com/hiroyaiyori/cmux-devkit")
++    private let docsURL = Bundle.main.url(forResource: "shibuki-guide", withExtension: "md")
+ 
+     private var version: String? { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String }
+     private var build: String? { Bundle.main.infoDictionary?["CFBundleVersion"] as? String }
+@@ -31,7 +31,7 @@
+ 
+             VStack(alignment: .center, spacing: 32) {
+                 VStack(alignment: .center, spacing: 8) {
+-                    Text(String(localized: "about.appName", defaultValue: "cmux"))
++                    Text(String(localized: "about.appName", defaultValue: "shibuki"))
+                         .cmuxFont(.title)
+                         .bold()
+                     Text(String(localized: "about.description", defaultValue: "A Ghostty-based terminal with vertical tabs\nand a notification panel for macOS."))
+--- a/Sources/SpinnerGalleryRootView.swift
++++ b/Sources/SpinnerGalleryRootView.swift
+@@ -18,7 +18,7 @@
+                 makeView: { AnyView(GPUSpinner(style: .macOSSpokes, color: color).frame(width: dim, height: dim)) }
+             ),
+             SpinnerSpec(
+-                title: "GPU arc (legacy cmux)",
++                title: "GPU arc (legacy)",
+                 mechanism: "Core Animation transform.rotation.z, continuous linear. GPU-composited, 0 main-thread work per frame. Same energy profile as spokes, different look.",
+                 energy: .low,
+                 shipping: false,
+--- a/Sources/ContentView.swift
++++ b/Sources/ContentView.swift
+@@ -15850,10 +15850,10 @@
+ }
+ 
+ private struct SidebarHelpMenuButton: View {
+-    private let docsURL = URL(string: "https://cmux.com/docs")
+-    private let changelogURL = URL(string: "https://cmux.com/docs/changelog")
+-    private let githubURL = URL(string: "https://github.com/manaflow-ai/cmux")
+-    private let githubIssuesURL = URL(string: "https://github.com/manaflow-ai/cmux/issues")
++    private let docsURL = Bundle.main.url(forResource: "shibuki-guide", withExtension: "md")
++    private let changelogURL = URL(string: "https://github.com/hiroyaiyori/cmux-devkit/releases")
++    private let githubURL = URL(string: "https://github.com/hiroyaiyori/cmux-devkit")
++    private let githubIssuesURL = URL(string: "https://github.com/hiroyaiyori/cmux-devkit/issues")
+     private let discordURL = URL(string: "https://discord.gg/xsgFEVrWCZ")
+     private let helpTitle = String(localized: "sidebar.help.button", defaultValue: "Help")
+     private let buttonSize = SidebarFooterButtonMetrics.buttonSize
+--- a/Packages/macOS/CmuxAppKitSupportUI/Sources/CmuxAppKitSupportUI/AboutTitlebarDebug/Values/AboutWindowKind.swift
++++ b/Packages/macOS/CmuxAppKitSupportUI/Sources/CmuxAppKitSupportUI/AboutTitlebarDebug/Values/AboutWindowKind.swift
+@@ -36,7 +36,7 @@
+     public var fallbackTitle: String {
+         switch self {
+         case .about:
+-            return "About cmux"
++            return String(localized: "menu.app.about", defaultValue: "About shibuki", bundle: .main)
+         }
+     }
+ 
+--- a/Packages/macOS/CmuxAppKitSupportUI/Sources/CmuxAppKitSupportUI/AboutTitlebarDebug/Values/AboutTitlebarDebugOptions.swift
++++ b/Packages/macOS/CmuxAppKitSupportUI/Sources/CmuxAppKitSupportUI/AboutTitlebarDebug/Values/AboutTitlebarDebugOptions.swift
+@@ -71,7 +71,7 @@
+         case .about:
+             return AboutTitlebarDebugOptions(
+                 overridesEnabled: false,
+-                windowTitle: "About cmux",
++                windowTitle: kind.fallbackTitle,
+                 titleVisibility: .hidden,
+                 titlebarAppearsTransparent: true,
+                 movableByWindowBackground: false,
+--- a/Sources/Panels/BrowserPanelView.swift
++++ b/Sources/Panels/BrowserPanelView.swift
+@@ -1207,7 +1207,6 @@
+                     browserScreenshotCopiedIndicator
+                     browserProfileButton
+                     browserThemeModeButton
+-                    browserOverflowMenu
+                 } else {
+                     // Keep the stable wide-row sizing and place Inspect/DevTools
+                     // immediately before the trailing More affordance.
+@@ -1225,8 +1224,9 @@
+                     browserProfileButton
+                     browserThemeModeButton
+                     developerToolsButton
+-                    browserOverflowMenu
+                 }
++                openInDefaultBrowserButton
++                browserOverflowMenu
+             }
+             .accessibilityElement(children: .contain)
+             .accessibilityIdentifier("BrowserToolbarAccessoryRow")
+@@ -1513,6 +1513,22 @@
+         case nil:
+             break
+         }
++    }
++
++    private var openInDefaultBrowserButton: some View {
++        let label = String(localized: "browser.openInDefaultBrowser", defaultValue: "Open in Default Browser")
++        return Button {
++            _ = BrowserActionDispatcher.openInDefaultBrowser(panel)
++        } label: {
++            CmuxSystemSymbolImage(systemName: "arrow.up.right.square", pointSize: devToolsButtonIconSize, weight: .medium, tint: devToolsColorOption.color(accent: cmuxAccent))
++                .frame(width: addressBarButtonSize, height: addressBarButtonSize)
++                .contentShape(Rectangle())
++        }
++        .buttonStyle(OmnibarAddressButtonStyle())
++        .disabled(BrowserActionDispatcher.externalBrowserURL(for: panel) == nil)
++        .safeHelp(label)
++        .accessibilityLabel(label)
++        .accessibilityIdentifier("BrowserOpenInDefaultBrowserButton")
+     }
+ 
+     private var developerToolsButton: some View {
+--- a/Sources/BrowserActionDispatcher.swift
++++ b/Sources/BrowserActionDispatcher.swift
+@@ -32,7 +32,7 @@
+             appDelegate.hardReloadBrowserPanelForShortcut(panel)
+             return true
+         case .openInDefaultBrowser:
+-            return openInDefaultBrowser(panel)
++            return Self.openInDefaultBrowser(panel)
+         case .focusAddressBar:
+             guard panel.chromeVisibility.allowsAddressBarFocus else {
+                 return true
+@@ -91,13 +91,18 @@
+         }
+     }
+ 
+-    private func openInDefaultBrowser(_ panel: BrowserPanel) -> Bool {
++    static func externalBrowserURL(for panel: BrowserPanel) -> URL? {
+         guard let rawURL = panel.preferredURLStringForOmnibar(),
+               let url = URL(string: rawURL),
+               let scheme = url.scheme?.lowercased(),
+               scheme == "http" || scheme == "https" else {
+-            return false
+-        }
++            return nil
++        }
++        return url
++    }
++
++    static func openInDefaultBrowser(_ panel: BrowserPanel) -> Bool {
++        guard let url = externalBrowserURL(for: panel) else { return false }
+         return NSWorkspace.shared.open(url)
+     }
+ 

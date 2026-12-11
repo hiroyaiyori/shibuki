@@ -1,0 +1,325 @@
+#!/usr/bin/env python3
+"""cmux-devkit container link publisher and read-only file worker."""
+import argparse
+import contextlib
+import hashlib
+import json
+import codecs
+import os
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+import stat
+import tempfile
+import pwd
+import sys
+import time
+from urllib.parse import quote
+
+TYPES = {
+    ".md": "text/plain; charset=utf-8", ".markdown": "text/plain; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8", ".log": "text/plain; charset=utf-8",
+    ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
+    ".gif": "image/gif", ".avif": "image/avif", ".bmp": "image/bmp",
+    ".mp4": "video/mp4", ".mov": "video/quicktime", ".m4v": "video/mp4", ".webm": "video/webm",
+    ".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".wav": "audio/wav", ".pdf": "application/pdf",
+}
+WEEK = 7 * 86400
+
+
+def directory():
+    p = Path.home() / ".cache/cmux-devkit/container-links"
+    p.mkdir(mode=0o700, exist_ok=True, parents=True)
+    if p.is_symlink() or p.stat().st_uid != os.getuid() or p.stat().st_mode & 0o077:
+        raise ValueError("Container link directory must belong to the publishing user and be private")
+    return p
+
+
+def database():
+    db = sqlite3.connect(directory() / "links.sqlite", timeout=5)
+    db.execute("CREATE TABLE IF NOT EXISTS link (token TEXT PRIMARY KEY, path TEXT UNIQUE, expires INTEGER)")
+    db.execute("CREATE TABLE IF NOT EXISTS folder (token TEXT PRIMARY KEY, path TEXT UNIQUE, expires INTEGER, dev INTEGER, ino INTEGER)")
+    return db
+
+
+def regular(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise ValueError("Expected a regular file")
+    return os.fdopen(fd, "rb")
+
+
+def content_kind(name, file):
+    known = TYPES.get(Path(name).suffix.lower())
+    if known:
+        return known
+    # Show source (including HTML and SVG) as inert text. An unknown binary
+    # can be downloaded without asking WebKit to interpret its contents.
+    sample = file.read(8192)
+    file.seek(0)
+    try:
+        codecs.getincrementaldecoder("utf-8")().decode(sample, final=len(sample) < 8192)
+        if b"\x00" not in sample:
+            return "text/plain; charset=utf-8"
+    except UnicodeDecodeError:
+        pass
+    return "application/octet-stream"
+
+
+def publish(filename):
+    path = Path(filename).expanduser().resolve(strict=True)
+    folder = path.is_dir()
+    if not folder:
+        with regular(path):
+            pass
+    port = int((directory() / "port").read_text())
+    db = database()
+    try:
+        with db:
+            now = int(time.time())
+            db.execute("DELETE FROM link WHERE expires <= ?", (now,))
+            db.execute("DELETE FROM folder WHERE expires <= ?", (now,))
+            params = (secrets.token_hex(24), str(path), now + WEEK)
+            if folder:
+                info = path.stat()
+                db.execute("DELETE FROM folder WHERE path=? AND (dev!=? OR ino!=?)", (str(path), info.st_dev, info.st_ino))
+                db.execute("INSERT INTO folder VALUES(?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET expires=excluded.expires",
+                           (*params, info.st_dev, info.st_ino))
+                token = db.execute("SELECT token FROM folder WHERE path=?", (str(path),)).fetchone()[0]
+            else:
+                db.execute("INSERT INTO link VALUES(?,?,?) ON CONFLICT(path) DO UPDATE SET expires=excluded.expires", params)
+                token = db.execute("SELECT token FROM link WHERE path=?", (str(path),)).fetchone()[0]
+    finally:
+        db.close()
+    if folder:
+        return f"http://localhost:{port}/d/{token}/{quote(path.name or 'root', safe='')}/"
+    return f"http://localhost:{port}/{token}/{quote(path.name, safe='')}"
+
+
+def span(header, size):
+    match = re.fullmatch(r"bytes=([0-9]*)-([0-9]*)", header)
+    if not match or not any(match.groups()) or not size:
+        raise ValueError("Range not satisfiable")
+    lo, hi = match.groups()
+    start = int(lo) if lo else max(0, size - int(hi))
+    end = min(size - 1, int(hi)) if lo and hi else size - 1
+    if start > end:
+        raise ValueError("Range not satisfiable")
+    return start, end
+
+
+def header(status, **fields):
+    sys.stdout.buffer.write((json.dumps(dict(status=status, **fields)) + "\n").encode())
+    sys.stdout.buffer.flush()
+
+
+def serve_file(req):
+    db = database()
+    try:
+        row = db.execute("SELECT path FROM link WHERE token=? AND expires>?", (req["token"], time.time())).fetchone()
+    finally:
+        db.close()
+    if not row or Path(row[0]).name != req["name"]:
+        header(404)
+        return
+    path = Path(row[0])
+    with regular(path) as f:
+        send_bytes(req, path.name, f)
+
+
+def send_bytes(req, name, f):
+    info = os.fstat(f.fileno())
+    size = info.st_size
+    identity = (info.st_dev, info.st_ino, size, info.st_mtime_ns, info.st_ctime_ns)
+    etag = '"' + hashlib.sha256(repr(identity).encode()).hexdigest() + '"'
+    if req.get("etag") == etag:
+        header(304, etag=etag)
+        return
+    first, last, status = 0, size - 1, 200
+    if req.get("range") and req.get("if_range") in (None, "", etag):
+        try:
+            first, last = span(req["range"], size)
+        except ValueError:
+            header(416, size=size)
+            return
+        status = 206
+    header(status, size=size, first=first, last=last, etag=etag, kind=content_kind(name, f))
+    if req["method"] == "GET":
+        remaining = last - first + 1
+        f.seek(first)
+        while remaining:
+            data = f.read(min(256 * 1024, remaining))
+            if not data:
+                # A short response signals the interrupted transfer to the browser.
+                return
+            sys.stdout.buffer.write(data)
+            remaining -= len(data)
+
+
+def visible(name):
+    return (bool(name) and not name.startswith(".") and "/" not in name
+            and name.isprintable() and len(os.fsencode(name)) <= 255)
+
+
+@contextlib.contextmanager
+def descend(row, parts):
+    opts = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(row[0], opts)
+    try:
+        root = os.fstat(fd)
+        if (root.st_dev, root.st_ino) != tuple(row[1:]):
+            raise FileNotFoundError
+        for i, name in enumerate(parts):
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK if i == len(parts) - 1 else opts
+            child = os.open(name, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def directory_request(req):
+    db = database()
+    try:
+        row = db.execute("SELECT path,dev,ino FROM folder WHERE token=? AND expires>?",
+                         (req["token"], time.time())).fetchone()
+    finally:
+        db.close()
+    parts = req["parts"]
+    if (not row or (Path(row[0]).name or "root") != req["name"]
+            or not all(visible(part) for part in parts)):
+        header(404)
+        return
+    with descend(row, parts) as fd:
+        mode = os.fstat(fd).st_mode
+        if stat.S_ISDIR(mode):
+            items = []
+            with os.scandir(fd) as files:
+                for entry in files:
+                    if not visible(entry.name):
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        kind = "folder"
+                    elif entry.is_file(follow_symlinks=False):
+                        kind = "file"
+                    else:
+                        continue
+                    items.append((kind, entry.name))
+            items.sort(key=lambda item: (item[0] != "folder", item[1].casefold(), item[1]))
+            page = req.get("page", 1)
+            start = (page - 1) * 100
+            if page > 1 and start >= len(items):
+                header(404)
+                return
+            header(200, listing=items[start:start + 100], total=len(items))
+        elif parts and not req.get("trailing") and stat.S_ISREG(mode):
+            with os.fdopen(fd, "rb", closefd=False) as f:
+                send_bytes(req, parts[-1], f)
+        else:
+            header(404)
+
+
+def terminal_record(session):
+    if not re.fullmatch(r"[a-f0-9]{32}", session):
+        raise ValueError("Invalid terminal session")
+    return directory() / ("terminal-" + session)
+
+
+def process_birth(pid):
+    return Path("/proc", str(pid), "stat").read_text().rsplit(")", 1)[1].split()[19]
+
+
+def terminal_cwd(session):
+    info = json.loads(terminal_record(session).read_text())
+    pid = int(info["pid"])
+    try:
+        if process_birth(pid) == info["birth"]:
+            return os.readlink(f"/proc/{pid}/cwd")
+    except (OSError, ValueError):
+        pass
+    return info["cwd"]
+
+
+def enter_terminal(session, parent, root):
+    file = terminal_record(session)
+    directories = [root, str(Path.home()), "/"]
+    if parent:
+        # A restored tab can outlive its shell, its saved record, or its cwd.
+        try:
+            inherited = terminal_cwd(parent)
+        except (FileNotFoundError, NotADirectoryError, KeyError, ValueError, TypeError):
+            inherited = None
+        if isinstance(inherited, str) and os.path.isabs(inherited):
+            directories.insert(0, inherited)
+    for candidate in directories:
+        try:
+            os.chdir(candidate)
+            break
+        except (FileNotFoundError, NotADirectoryError, PermissionError):
+            if candidate == "/":
+                raise
+    with tempfile.NamedTemporaryFile(mode="w", dir=file.parent, delete=False) as f:
+        json.dump(dict(pid=os.getpid(), birth=process_birth(os.getpid()), cwd=os.getcwd()), f)
+    os.replace(f.name, file)
+    try:
+        login_shell = pwd.getpwuid(os.getuid()).pw_shell
+    except KeyError:
+        login_shell = None
+    for shell in (os.environ.get("SHELL"), login_shell, "/bin/sh"):
+        if shell and os.path.isabs(shell) and os.access(shell, os.X_OK):
+            os.execv(shell, [shell, "-i"])
+    raise RuntimeError("No interactive shell in the container")
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description="Print a clickable shibuki SSH link to a container file or directory.")
+    parser.add_argument("--terminal", help=argparse.SUPPRESS)
+    parser.add_argument("--parent", help=argparse.SUPPRESS)
+    parser.add_argument("--workdir", default="/", help=argparse.SUPPRESS)
+    parser.add_argument("--cwd", help=argparse.SUPPRESS)
+    parser.add_argument("--read-request", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--publish-candidates", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("file", nargs="?")
+    args = parser.parse_args()
+    if args.terminal:
+        enter_terminal(args.terminal, args.parent, args.workdir)
+    elif args.cwd:
+        print(json.dumps(terminal_cwd(args.cwd)))
+    elif args.read_request:
+        try:
+            req = json.load(sys.stdin)
+            if "parts" in req:
+                directory_request(req)
+            else:
+                serve_file(req)
+        except (OSError, ValueError):
+            header(404)
+    elif args.publish_candidates:
+        request = json.load(sys.stdin)
+        if isinstance(request, dict):
+            paths = request["paths"]
+            if any(path.startswith("./") for path in paths):
+                os.chdir(terminal_cwd(request["session"]))
+        else:
+            paths = request
+        for candidate in paths:
+            path = Path(candidate)
+            try:
+                if path.is_dir() or path.is_file():
+                    print(publish(candidate))
+                    break
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+        else:
+            sys.exit(3)
+    elif args.file:
+        try:
+            print(publish(args.file))
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            sys.exit(str(exc))
+    else:
+        parser.error("pass a file or directory to publish")

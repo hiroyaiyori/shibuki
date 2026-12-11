@@ -1,0 +1,175 @@
+--- a/Sources/ContentView.swift
++++ b/Sources/ContentView.swift
+@@ -915,6 +915,7 @@
+     // ContentView itself must not observe it: one agent notification would
+     // otherwise rebuild the terminal, sidebar, and window chrome together.
+     var notificationStore: TerminalNotificationStore { .shared }
++    @AppStorage(DevKitNavigation.preferenceKey) private var devKitVerticalTabs = DevKitNavigation.defaultEnabled
+     @EnvironmentObject var sidebarState: SidebarState
+     @EnvironmentObject var sidebarSelectionState: SidebarSelectionState
+     @EnvironmentObject var cmuxConfigStore: CmuxConfigStore
+@@ -1723,7 +1724,17 @@
+             selectedTabIds: $selectedTabIds, lastSidebarSelectionIndex: $lastSidebarSelectionIndex, sidebarRenderWorkerClient: $sidebarRenderWorkerClient
+         )
+         return Group {
+-            if featureFlags.isAppKitSidebarListEnabled {
++            if devKitVerticalTabs, sidebarSelectionState.selection == .tabs {
++                if let workspace = tabManager.selectedWorkspace {
++                    DevKitSurfaceSidebar(
++                        workspace: workspace,
++                        newTab: { tabManager.newSurface() },
++                        focus: { tabManager.focusSurface(tabId: workspace.id, surfaceId: $0) },
++                        closeTab: { tabManager.closePanelWithConfirmation(tabId: workspace.id, surfaceId: $0) }
++                    )
++                    .id(workspace.id)
++                }
++            } else if featureFlags.isAppKitSidebarListEnabled {
+                 // FLAG(sidebar-appkit-list-experiment): parent-driven
+                 // re-evaluations (divider width ticks, unrelated ContentView
+                 // state churn) skip the sidebar subtree; all sidebar content
+@@ -1856,6 +1867,7 @@
+             .accessibilityHidden(sidebarSelectionState.selection != .tabs)
+         }
+         .modifier(WorkspacePresentationModeContentTopPaddingModifier(
++            hasWorkspaceStrip: devKitVerticalTabs,
+             isFullScreen: isFullScreen,
+             runtimeCache: workspacePresentationModeRuntimeCache
+         ))
+@@ -2607,7 +2619,15 @@
+                     .ignoresSafeArea()
+                     .allowsHitTesting(false)
+ 
+-                contentAndSidebarLayout(appearance: appearance)
++                VStack(spacing: 0) {
++                    if devKitVerticalTabs {
++                        DevKitWorkspaceStrip(tabManager: tabManager) {
++                            sidebarSelectionState.selection = .tabs
++                        }
++                        .padding(.top, currentIsMinimalMode && isFullScreen ? 0 : WindowChromeMetrics.appTitlebarHeight)
++                    }
++                    contentAndSidebarLayout(appearance: appearance)
++                }
+ 
+                 WorkspaceTitlebarModeLayer {
+                     workspaceTitlebarBand(appearance: appearance)
+--- a/Sources/WorkspacePresentationModeContentTopPaddingModifier.swift
++++ b/Sources/WorkspacePresentationModeContentTopPaddingModifier.swift
+@@ -1,6 +1,7 @@
+ import SwiftUI
+ 
+ struct WorkspacePresentationModeContentTopPaddingModifier: ViewModifier {
++    let hasWorkspaceStrip: Bool
+     let isFullScreen: Bool
+     let runtimeCache: WorkspacePresentationModeRuntimeCache
+ 
+@@ -12,7 +13,7 @@
+     }
+ 
+     func body(content: Content) -> some View {
+-        content.padding(.top, ContentView.effectiveTitlebarPadding(
++        content.padding(.top, hasWorkspaceStrip ? 0 : ContentView.effectiveTitlebarPadding(
+             isMinimalMode: isMinimalMode,
+             isFullScreen: isFullScreen,
+             titlebarPadding: runtimeCache.titlebarPadding,
+--- a/Sources/cmuxApp.swift
++++ b/Sources/cmuxApp.swift
+@@ -1107,6 +1107,9 @@
+         historyCommands
+         cloudCommands
+         CommandGroup(after: .toolbar) {
++            DevKitNavigationToggle()
++            DevKitPinTabCommand()
++            Divider()
+             splitCommandButton(title: String(localized: "menu.view.toggleLeftSidebar", defaultValue: "Toggle Left Sidebar"), shortcut: menuShortcut(for: .toggleSidebar)) {
+                 // The AppKit-hosted Settings window has no SwiftUI
+                 // SidebarCommands; route the shared command to its split view
+--- a/Sources/Workspace.swift
++++ b/Sources/Workspace.swift
+@@ -4659,6 +4659,7 @@
+     /// top pane's tab bar is the titlebar row (traffic-light inset and window
+     /// drag area), so hiding it would put content under the window controls.
+     static func tabBarVisibility(defaults: UserDefaults) -> TabBarVisibility {
++        if DevKitNavigation.isEnabled(defaults: defaults) { return .never }
+         if WorkspacePresentationModeSettings.isMinimal(defaults: defaults) { return .always }
+         return AppCatalogSection().tabBarVisibility.value(in: defaults).bonsplitVisibility
+     }
+--- a/vendor/bonsplit/Sources/Bonsplit/Public/BonsplitConfiguration.swift
++++ b/vendor/bonsplit/Sources/Bonsplit/Public/BonsplitConfiguration.swift
+@@ -32,8 +32,13 @@
+     /// Show the pane tab bar only when there are multiple tabs to switch between.
+     case multipleTabs
+ 
++    /// Another navigation view owns the pane's tab controls.
++    case never
++
+     public func showsTabBar(tabCount: Int) -> Bool {
+         switch self {
++        case .never:
++            return false
+         case .always:
+             return true
+         case .multipleTabs:
+--- a/Resources/Localizable.xcstrings
++++ b/Resources/Localizable.xcstrings
+@@ -1,6 +1,40 @@
+ {
+   "sourceLanguage": "en",
+   "strings": {
++    "devkit.navigation.layout": {
++      "extractionState": "manual",
++      "localizations": {
++        "en": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "Workspaces on Top, Tabs on Left"
++          }
++        },
++        "ja": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "ワークスペースを上、タブを左に表示"
++          }
++        }
++      }
++    },
++    "devkit.navigation.pane": {
++      "extractionState": "manual",
++      "localizations": {
++        "en": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "Pane %lld"
++          }
++        },
++        "ja": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "ペイン %lld"
++          }
++        }
++      }
++    },
+     "browser.omnibar.accessibilityLabel": {
+       "extractionState": "manual",
+       "localizations": {
+--- a/cmuxTests/KeyboardShortcutSettingsFileStoreStartupTests.swift
++++ b/cmuxTests/KeyboardShortcutSettingsFileStoreStartupTests.swift
+@@ -899,10 +899,18 @@
+     func testWorkspaceTabBarVisibilityHonorsSettingOutsideMinimalMode() throws {
+         let defaults = try XCTUnwrap(UserDefaults(suiteName: "cmux.tests.tabBarVisibility.\(UUID().uuidString)"))
+         defaults.set(PaneTabBarVisibility.multipleTabs.rawValue, forKey: AppCatalogSection().tabBarVisibility.userDefaultsKey)
++        XCTAssertEqual(Workspace.tabBarVisibility(defaults: defaults), .never)
++        for count in [0, 1, 3] {
++            XCTAssertFalse(Workspace.tabBarVisibility(defaults: defaults).showsTabBar(tabCount: count))
++        }
++
++        defaults.set(false, forKey: DevKitNavigation.preferenceKey)
+         XCTAssertEqual(Workspace.tabBarVisibility(defaults: defaults), .multipleTabs)
+ 
+         defaults.set(WorkspacePresentationModeSettings.Mode.minimal.rawValue, forKey: WorkspacePresentationModeSettings.modeKey)
+         XCTAssertEqual(Workspace.tabBarVisibility(defaults: defaults), .always)
++        defaults.set(true, forKey: DevKitNavigation.preferenceKey)
++        XCTAssertEqual(Workspace.tabBarVisibility(defaults: defaults), .never)
+     }
+ 
+     func testTabBarVisibilityRejectsInvalidValueFromCmuxJSON() throws {

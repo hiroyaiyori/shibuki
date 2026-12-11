@@ -1,0 +1,61 @@
+--- a/Sources/ContentView.swift
++++ b/Sources/ContentView.swift
+@@ -1727,7 +1727,7 @@
+             if devKitVerticalTabs, sidebarSelectionState.selection == .tabs {
+                 if let workspace = tabManager.selectedWorkspace {
+                     DevKitSurfaceSidebar(
+-                        workspace: workspace,
++                        workspace: workspace, sessionStore: sessionIndexStore,
+                         newTab: { tabManager.newSurface() },
+                         focus: { tabManager.focusSurface(tabId: workspace.id, surfaceId: $0) },
+                         closeTab: { tabManager.closePanelWithConfirmation(tabId: workspace.id, surfaceId: $0) }
+--- a/Sources/AppDelegate.swift
++++ b/Sources/AppDelegate.swift
+@@ -15838,7 +15838,9 @@
+                 let showing = context.sidebarState.isVisible && context.sidebarSelectionState.selection == .tabs
+                 context.sidebarSelectionState.selection = .tabs
+                 context.sidebarState.setVisible(true)
+-                defaults.set(!showing || !visible, forKey: DevKitNavigation.treePreference)
++                let fileSelected = defaults.string(forKey: DevKitNavigation.toolPreference) != DevKitSidebarTab.vault.rawValue
++                defaults.set(DevKitSidebarTab.file.rawValue, forKey: DevKitNavigation.toolPreference)
++                defaults.set(!showing || !visible || !fileSelected, forKey: DevKitNavigation.treePreference)
+                 return true
+             }
+ #if DEBUG
+--- a/Sources/FileExplorerSearchController.swift
++++ b/Sources/FileExplorerSearchController.swift
+@@ -459,6 +459,12 @@
+     }
+ 
+     func search(query rawQuery: String, rootPath: String, scope: FileSearchScope, contentRevision: Int = 0) {
++        search(query: rawQuery, rootPath: rootPath, scope: scope, contentRevision: contentRevision,
++               command: nil, environment: nil)
++    }
++
++    func search(query rawQuery: String, rootPath: String, scope: FileSearchScope, contentRevision: Int,
++                command: FileSearchRipgrepExecutable?, environment: [String: String]?) {
+         let query = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+         let nextRequest = Request(
+             query: query,
+@@ -487,11 +493,11 @@
+             startRemoteSearch(provider: provider, query: query, rootPath: rootPath)
+             return
+         }
+-        guard scope == .local else {
++        guard scope == .local || command != nil else {
+             emit(status: .unsupported, isSearching: false)
+             return
+         }
+-        let resolution = RipgrepExecutableResolver.resolution()
++        let resolution = command.map(RipgrepExecutableResolution.found) ?? RipgrepExecutableResolver.resolution()
+         let executable: FileSearchRipgrepExecutable
+         switch resolution {
+         case .found(let resolvedExecutable):
+@@ -516,6 +522,7 @@
+ 
+         let process = Process()
+         process.executableURL = executable.url
++        if let environment { process.environment = environment }
+         process.arguments = executable.prefixArguments + [
+             "--json",
+             "--line-number",

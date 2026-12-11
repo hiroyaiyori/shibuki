@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""Package gg's built server and web client with pinned SSH host runtimes."""
+import argparse
+import base64
+import gzip
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import tarfile
+import tempfile
+
+SCRIPTS = Path(__file__).resolve().parent
+BUN = "1.3.14"
+# npm integrity of the official @oven packages, from the build toolchain's lock.
+RUNTIMES = {
+    "bun-darwin-aarch64": "Omj20SuiHBOUjUBIyqtkNjSUIjOtEOJwmbix/ZyFH4BaQ6OZTaaRWIR4TjHVz0yadHgli6lLTiAh1uarnvD49A==",
+    "bun-darwin-x64-baseline": "OSfsTZstc898HHElhU4NccaBGOSSDn5VfahiVTnidZ9B/+wb7WTyfZJaBeJcfjwJ9H2W9uTh2TGtl3UfcXgV9g==",
+    "bun-linux-x64-baseline": "q/8EdOC0yUE8FPeoOVq8/Pw5I9/tJaYmUfO/uDUAREx8IUnOJH1RJ5A3BjFqre8pvJoiZA9AovPJq5FnNNjSxA==",
+    "bun-linux-aarch64": "X5SsPZHs+iYO8R/efIcRtc7gT2Q2DgPfliCxEkx4cXBumwkw0c/EsHMNwH3EgGpCDaZ7IYVPhpCG/xBOQHEwZw==",
+    "bun-linux-x64-musl-baseline": "n6iE71G4lQE4XkrZhQQcL5YUlxDbnq6nqV7zeQi33PMsLT/0kYE+RvHOtBWZ3w0wMdXZfINmp63hIb9ijUBGtw==",
+    "bun-linux-aarch64-musl": "jmqOA92Cd1NL/1XBd4bFkJLxQ86K0RW7ohxS2qzzAvuitO4JiIxjjTeCspoU44zCozH72HpfZfUE2On31OjnWA==",
+}
+
+
+def fetch(url, output):
+    subprocess.run(["curl", "-fLsS", "--retry", "2", "--max-time", "180", url, "-o", str(output)], check=True)
+
+
+def build(package, dest, cache):
+    for path in ("dist/client/index.html", "dist/server/index.js", "dist/server/cli.js", "bin/gg", "LICENSE"):
+        if not (package / path).is_file():
+            raise ValueError(f"Missing {package / path}")
+    cache.mkdir(parents=True, exist_ok=True)
+    dest.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dest) as temp:
+        stage = Path(temp)
+        for name, integrity in RUNTIMES.items():
+            filename = name + ".tgz"
+            source = cache / filename
+            if not source.exists():
+                fetch(f"https://registry.npmjs.org/@oven/{name}/-/{name}-{BUN}.tgz", stage / filename)
+                source = stage / filename
+            if base64.b64encode(hashlib.sha512(source.read_bytes()).digest()).decode() != integrity:
+                raise ValueError(f"Checksum mismatch for {source}")
+            if source == stage / filename:
+                shutil.copyfile(source, cache / filename)
+            else:
+                shutil.copyfile(source, stage / filename)
+        assets = stage / "gg-dist.tar.gz"
+        files = {str(p.relative_to(package)): p for p in (package / "dist").rglob("*") if p.is_file()}
+        files.update({k: package / k for k in ("bin/gg", "LICENSE")})
+        files["Bun-LICENSE.md"] = SCRIPTS / "Bun-LICENSE.md"
+        files["bin/gg-host.mjs"] = SCRIPTS / "gg-host.mjs"
+        with assets.open("wb") as stream, gzip.GzipFile(filename="", fileobj=stream, mode="wb", mtime=0) as compressed:
+            with tarfile.open(fileobj=compressed, mode="w") as archive:
+                for name, path in sorted(files.items()):
+                    entry = tarfile.TarInfo(name)
+                    entry.size = path.stat().st_size
+                    entry.mode = 0o755 if name == "bin/gg" else 0o644
+                    with path.open("rb") as content:
+                        archive.addfile(entry, content)
+        manifest = {"bun": BUN, "dist_sha256": hashlib.sha256(assets.read_bytes()).hexdigest(), "runtimes": RUNTIMES}
+        (stage / "release.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        (dest / "scripts").mkdir(exist_ok=True)
+        for name in ("install-gg", "check-gg", "gg-runtime-target", "gg-host.mjs"):
+            shutil.copy2(SCRIPTS / name, dest / "scripts" / name)
+        shutil.copy2(SCRIPTS / "update-gg-ssh", dest / "update-gg.command")
+        for output in stage.iterdir():
+            output.replace(dest / output.name)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("package", type=Path, help="built gg-macos directory")
+    parser.add_argument("dest", type=Path)
+    parser.add_argument("--cache", type=Path, default=SCRIPTS.parent / ".build/gg-runtimes")
+    args = parser.parse_args()
+    build(args.package, args.dest, args.cache)

@@ -1,0 +1,40 @@
+#!/bin/bash
+# Build the pinned server and client used by both the Mac app and the SSH distribution.
+set -euo pipefail
+root=$(cd -- "$(dirname -- "$0")/.." && pwd)
+dest=${1:?Missing staged gg directory}
+rev=b19253ed196705728c628efeafe3012dd81a02b1
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+mkdir -p "$stage/src" "$stage/package/bin"
+if [[ -n ${NMUX_GG_SOURCE:-} ]]; then
+    repo="$NMUX_GG_SOURCE"
+else
+    repo="$stage/git"
+    git init -q "$repo"
+    git -C "$repo" fetch -q --depth=1 https://github.com/hiroyaiyori/gg.git "$rev"
+fi
+git -C "$repo" archive "$rev" | tar -xf - -C "$stage/src"
+git -C "$stage/src" apply "$root/patches/gg-live-history.patch"
+npm install --no-audit --no-fund --prefix "$stage/tools" bun@1.3.14
+bun="$stage/tools/node_modules/.bin/bun"
+cp "$("$bun" -e 'console.log(process.execPath)')" "$stage/package/bin/bun"
+(
+    cd "$stage/src"
+    "$bun" install --frozen-lockfile --ignore-scripts --no-progress
+    NODE_ENV=production node node_modules/vite/bin/vite.js build
+    NODE_ENV=production "$bun" build server/index.ts server/cli.ts --outdir dist/server --target bun --production
+)
+mv "$stage/src/dist" "$stage/package/dist"
+cp "$stage/src/LICENSE" "$stage/package/LICENSE"
+cat > "$stage/package/bin/gg" <<'WRAPPER'
+#!/bin/sh
+set -eu
+bin=$(cd -- "$(dirname -- "$0")" && pwd)
+export NODE_ENV=production
+exec "$bin/bun" "$bin/../dist/server/cli.js" "$@"
+WRAPPER
+chmod 755 "$stage/package/bin/gg"
+python3 "$root/scripts/check-gg" "$stage/package/bin/gg"
+mkdir -p "$dest"
+ditto --norsrc --noextattr "$stage/package" "$dest"

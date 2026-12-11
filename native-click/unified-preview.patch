@@ -1,0 +1,115 @@
+--- a/Sources/RemoteTerminalFilePreviewCoordinator.swift
++++ b/Sources/RemoteTerminalFilePreviewCoordinator.swift
+@@ -76,46 +76,26 @@
+         // Use the container root only for workspace bindings installed on this Mac.
+         let groups = DevKitContainerGroups.shared
+         let group = groups.target(workspace, sourcePanelID)
+-        let binding = group?.preview ?? (groups.grouped(workspace) ? nil : WorkspacePathPreview.load(workspace: workspace.id, destination: configuration.destination))
+-        let previewURL = binding.flatMap { binding -> URL? in
++        let binding = groups.grouped(workspace) ? nil : WorkspacePathPreview.load(workspace: workspace.id, destination: configuration.destination)
++        let previewURL = binding.flatMap { binding in
+             let host = String(configuration.destination.split(separator: "@").last ?? "")
+-            // Preserve relative spellings until the guest can read this particular shell's cwd.
+-            let prefix = "/.nmux-path-" + UUID().uuidString + "/"
+-            let paths = RemoteTerminalPathResolver().candidates(
+-                tokens: tokens, workingDirectory: group == nil ? binding.root : prefix,
+-                homeDirectory: group?.home, remoteHost: host
+-            ).map { $0.hasPrefix(prefix) ? "./" + String($0.dropFirst(prefix.count)) : $0 }
+-            return binding.url(workspace: workspace.id, paths: paths, session: group?.session)
++            let paths = RemoteTerminalPathResolver().candidates(tokens: tokens, workingDirectory: binding.root,
++                homeDirectory: nil, remoteHost: host)
++            return binding.url(workspace: workspace.id, paths: paths)
+         }
+         if binding != nil && previewURL == nil {
+             if !confirmedFileOnly { NSSound.beep() }
+             return true
+         }
++        let useFilePreview = group != nil || (binding == nil && DevKitNavigation.isEnabled(defaults: defaults))
+         let task = Task { [weak self, weak workspace, weak panel, weak sourceSurface] in
+             defer {
+                 if self?.tasks[sourcePanelID]?.id == requestID {
+                     self?.tasks.removeValue(forKey: sourcePanelID)
+                 }
+             }
+-            do {
+-                let targetURL: URL = try await withThrowingTaskGroup(of: URL.self) { group in
+-                    if let previewURL {
+-                        if confirmedFileOnly {
+-                            return try await DevKitGuestFiles.resolveFile(previewURL, remote: configuration)
+-                        }
+-                        return previewURL
+-                    }
+-                    group.addTask { try await loader.load(tokens: tokens, workingDirectory: directory) }
+-                    group.addTask {
+-                        // A genuine transfer deadline, not a delay used to synchronize UI state.
+-                        try await clock.sleep(for: timeout)
+-                        throw URLError(.timedOut)
+-                    }
+-                    defer { group.cancelAll() }
+-                    return try await group.next()!
+-                }
+-                try Task.checkCancellation()
+-                guard let self, let workspace, let panel, let sourceSurface,
++            @MainActor func isCurrent() -> Bool {
++                guard let workspace, let panel, let sourceSurface,
+                       !ManagedFileTransferPolicy.isDisabled,
+                       !workspace.isRetiredFromOwningTabManager,
+                       workspace.remoteTerminalFilePreviewConfiguration(for: sourcePanelID) == configuration,
+@@ -128,12 +108,35 @@
+                       sourceSurface.owningWorkspace() === workspace,
+                       workspace.owningTabManager?.selectedTabId == workspace.id,
+                       workspace.focusedPanelId == sourcePanelID,
+-                      panel.hostedView.window?.isKeyWindow == true else {
+-                    #if DEBUG
+-                    cmuxDebugLog("remotePreview.discarded request=\(requestID.uuidString)")
+-                    #endif
++                      panel.hostedView.window?.isKeyWindow == true,
++                      !Task.isCancelled else { return false }
++                return true
++            }
++            do {
++                if useFilePreview {
++                    guard let workspace, let pane = workspace.paneId(forPanelId: sourcePanelID), isCurrent() else { return }
++                    let entry = try await DevKitGuestFiles.terminalEntry(tokens: tokens, guest: group, directory: directory,
++                        remote: configuration, provider: provider)
++                    if confirmedFileOnly && entry.directory { return }
++                    try await DevKitRemotePreview.open(entry, guest: group, remote: configuration,
++                        provider: provider, workspace: workspace, pane: pane, isCurrent: isCurrent)
+                     return
+                 }
++                let targetURL: URL = try await withThrowingTaskGroup(of: URL.self) { group in
++                    if let previewURL {
++                        return try await DevKitGuestFiles.resolveTicket(previewURL, remote: configuration, filesOnly: confirmedFileOnly)
++                    }
++                    group.addTask { try await loader.load(tokens: tokens, workingDirectory: directory) }
++                    group.addTask {
++                        // A genuine transfer deadline, not a delay used to synchronize UI state.
++                        try await clock.sleep(for: timeout)
++                        throw URLError(.timedOut)
++                    }
++                    defer { group.cancelAll() }
++                    return try await group.next()!
++                }
++                try Task.checkCancellation()
++                guard let self, let workspace, isCurrent() else { return }
+                 if previewURL != nil {
+                     guard let pane = workspace.paneId(forPanelId: sourcePanelID),
+                           let preview = workspace.newBrowserSurface(inPane: pane, url: targetURL, focus: true,
+@@ -142,14 +145,11 @@
+                         NSSound.beep()
+                         return
+                     }
+-                    if let group { groups.assign(group, workspace: workspace, panel: preview.id) }
+-                    if confirmedFileOnly {
+-                        workspace.setPanelCustomTitle(panelId: preview.id, title: targetURL.lastPathComponent,
+-                            propagateToRemoteTmux: false, propagateToCloud: false)
+-                    }
++                    workspace.setPanelCustomTitle(panelId: preview.id, title: targetURL.lastPathComponent,
++                        propagateToRemoteTmux: false, propagateToCloud: false)
+                     if DevKitNavigation.isEnabled(defaults: self.defaults) {
+                         DevKitPreviews.shared.opened(preview.id, in: workspace,
+-                            origin: group?.container ?? configuration.displayTarget, path: targetURL.absoluteString)
++                            origin: configuration.displayTarget, path: targetURL.absoluteString)
+                     }
+                     return
+                 }

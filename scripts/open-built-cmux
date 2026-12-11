@@ -1,0 +1,85 @@
+#!/bin/bash
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+tag=devkit-preview
+name=shibuki.app
+build_name="cmux DEV $tag.app"
+bundle_id=com.cmuxterm.app.debug.devkit.preview
+derived=${CMUX_DERIVED_DATA:-$root/.build/xcode-derived}
+dest=${CMUX_DEVKIT_APPS_DIR:-$HOME/Library/Application Support/cmux-devkit/Applications}
+source_app=${CMUX_DEVKIT_SOURCE_APP:-$derived/Build/Products/Debug/$build_name}
+if [[ ! -d "$source_app" && -z ${CMUX_DEVKIT_SOURCE_APP:-} ]]; then
+  # An existing install can adopt the new name without recompiling cmux.
+  if [[ -d "$dest/$name" ]]; then source_app="$dest/$name"; elif [[ -d "$dest/nmux.app" ]]; then source_app="$dest/nmux.app"; else source_app="$dest/$build_name"; fi
+fi
+release=/Applications/cmux.app
+case "${1:-}" in
+  ""|--prepare-only) ;;
+  *) echo "Usage: $0 [--prepare-only]" >&2; exit 2 ;;
+esac
+[[ $(plutil -extract CFBundleIdentifier raw "$source_app/Contents/Info.plist") == "$bundle_id" ]] ||
+  { echo "shibuki のビルドが見つかりません。bash scripts/build-cmux でビルドしてください。" >&2; exit 1; }
+mkdir -p "$dest"
+stage=$(mktemp -d "$dest/.prepare.XXXXXXXX")
+trap 'rm -rf "$stage"' EXIT
+app="$stage/$name"
+# A File Provider may attach FinderInfo to bundles in Documents even after xattr removal.
+ditto --norsrc --noextattr --noacl "$source_app" "$app"
+plist="$app/Contents/Info.plist"
+plutil -replace CMUXDevKitHideAccountFeatures -bool true "$plist"
+python3 "$root/scripts/brand-macos.py" "$app"
+if [[ -x "$release/Contents/Resources/bin/ghostty" ]] &&
+   [[ $(plutil -extract CFBundleShortVersionString raw "$release/Contents/Info.plist") == 0.65.2 ]]; then
+  manifest=$(plutil -extract CMUXRemoteDaemonManifestJSON raw "$release/Contents/Info.plist" 2>/dev/null || true)
+  if [[ -n "$manifest" ]] && python3 -c 'import json,sys; sys.exit(json.load(sys.stdin).get("releaseTag") != "v0.65.2.2")' <<<"$manifest"; then
+    plutil -replace CMUXRemoteDaemonManifestJSON -string "$manifest" "$plist"
+    # The skipped Zig build produces an executable stub, so compare the contents.
+    if ! cmp -s "$release/Contents/Resources/bin/ghostty" "$app/Contents/Resources/bin/ghostty"; then
+      install -m 755 "$release/Contents/Resources/bin/ghostty" "$app/Contents/Resources/bin/ghostty"
+    fi
+    # The matching release client uses its sibling manifest to select the Linux SSH bootstrap.
+    bin="$app/Contents/Resources/bin"
+    release_bin="$release/Contents/Resources/bin"
+    if [[ -f "$release_bin/cmux-tui-ssh/manifest.json" ]] && cmp -s "$bin/cmux-tui" "$release_bin/cmux-tui"; then
+      ditto --norsrc --noextattr --noacl "$release_bin/cmux-tui-ssh" "$bin/cmux-tui-ssh"
+    fi
+  fi
+fi
+codesign --force --sign - --timestamp=none --preserve-metadata=identifier,entitlements,flags "$app"
+codesign --verify --deep --strict "$app"
+if [[ -e "$dest/$name" ]]; then
+  [[ $(plutil -extract CFBundleIdentifier raw "$dest/$name/Contents/Info.plist") == "$bundle_id" ]]
+fi
+# Atomically publish a complete bundle, keeping the previous copy until publication succeeds.
+python3 - "$app" "$dest/$name" <<'PY'
+import ctypes
+import errno
+import os
+import sys
+
+source, destination = map(os.fsencode, sys.argv[1:])
+try:
+    os.rename(source, destination)
+except OSError as exc:
+    if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+        raise
+    libc = ctypes.CDLL(None, use_errno=True)
+    rename_swap = 2  # RENAME_SWAP in macOS stdio.h
+    if libc.renamex_np(source, destination, rename_swap) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+PY
+app="$dest/$name"
+echo "$app"
+[[ ${1:-} != --prepare-only ]] || exit 0
+open "$app"
+socket="/tmp/cmux-debug-$tag.sock"
+for ((attempt=0; attempt<60; attempt++)); do
+  if [[ -S "$socket" ]] && "$app/Contents/Resources/bin/cmux" --socket "$socket" ping >/dev/null 2>&1; then
+    echo "shibuki のソケットが応答しました。"
+    exit 0
+  fi
+  sleep 1
+done
+echo "shibuki を開きましたが、60秒以内に $socket の応答を確認できませんでした。" >&2
+exit 1

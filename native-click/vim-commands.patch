@@ -1,0 +1,583 @@
+--- a/Sources/Panels/FilePreviewPanel.swift
++++ b/Sources/Panels/FilePreviewPanel.swift
+@@ -1723,13 +1723,17 @@
+ 
+     @discardableResult
+     func saveTextContent() -> Task<Void, Never>? {
+-        guard canEditText else { return nil }
+-        guard previewMode == .text else { return nil }
+-        guard !isSaving else { return nil }
++        saveTextContent(completion: { _ in })
++    }
++
++    @discardableResult
++    func saveTextContent(completion: @escaping @MainActor (Bool) -> Void) -> Task<Void, Never>? {
++        guard canEditText, previewMode == .text, !isSaving else { completion(false); return nil }
+         let currentContent = textView?.string ?? textContent
+         guard currentContent != originalTextContent else {
+             _ = replaceTextContentIfChanged(currentContent)
+             setTabMetadataDirtyState(false)
++            completion(true)
+             return nil
+         }
+ 
+@@ -1745,16 +1749,21 @@
+             let original = originalTextContent
+             remoteEditError = nil
+             return Task { [weak self] in
++                let saved: Bool
+                 do {
+                     try await remoteWriter.save(lease: lease, original: original, edited: currentContent, encoding: encoding)
+-                    guard let self, !self.isClosed, self.activeSaveGeneration == generation else { return }
++                    guard let self, !self.isClosed, self.activeSaveGeneration == generation else { completion(false); return }
+                     self.originalTextContent = currentContent
+                     self.setTabMetadataDirtyState(self.textContent != currentContent)
++                    saved = true
+                 } catch {
+-                    self?.remoteEditError = error.localizedDescription
++                    guard let self, !self.isClosed, self.activeSaveGeneration == generation else { completion(false); return }
++                    saved = false
++                    self.remoteEditError = error.localizedDescription
+                 }
+                 self?.activeSaveGeneration = nil
+                 self?.isSaving = false
++                completion(saved)
+             }
+         }
+         let textSaver = textSaver
+@@ -1778,21 +1787,25 @@
+                     excluding: self.fileContentObservationID
+                 )
+             }
+-            guard let self, self.activeSaveGeneration == generation else { return }
++            guard let self, self.activeSaveGeneration == generation else { completion(false); return }
+             self.activeSaveGeneration = nil
+             self.isSaving = false
+             let reconciliationTask: Task<Void, Never>?
++            let saved: Bool
+             switch result {
+             case .saved:
++                saved = true
+                 self.originalTextContent = currentContent
+                 self.setTabMetadataDirtyState(self.textContent != currentContent)
+                 self.isFileUnavailable = false
+                 reconciliationTask = self.reloadFromDisk()
+             case .failed(let fileExists):
++                saved = false
+                 self.isFileUnavailable = !fileExists
+                 reconciliationTask = self.handleObservedFileChange()
+             }
+             await reconciliationTask?.value
++            completion(saved)
+         }
+     }
+ 
+@@ -1913,7 +1926,7 @@
+ 
+     @ViewBuilder
+     private func content(previewRevision: Int) -> some View {
+-        if panel.isFileUnavailable {
++        if panel.isFileUnavailable && !panel.isDirty {
+             fileUnavailableView
+         } else {
+             switch panel.previewMode {
+--- a/Sources/Panels/MarkdownPanel.swift
++++ b/Sources/Panels/MarkdownPanel.swift
+@@ -508,13 +508,19 @@
+ 
+     @discardableResult
+     func saveTextContent() -> Task<Void, Never>? {
+-        guard !isSaving else { return nil }
++        saveTextContent(completion: { _ in })
++    }
++
++    @discardableResult
++    func saveTextContent(completion: @escaping @MainActor (Bool) -> Void) -> Task<Void, Never>? {
++        guard !isSaving else { completion(false); return nil }
+         let currentContent = textView?.string ?? textContent
+         guard currentContent != originalTextContent else {
+             textContent = currentContent
+             content = currentContent
+             isDirty = false
+             GlobalSearchCoordinator.shared.captureMarkdownPanel(self)
++            completion(true)
+             return nil
+         }
+ 
+@@ -550,20 +556,24 @@
+                     excluding: self.fileContentObservationID
+                 )
+             }
+-            guard let self, self.activeSaveGeneration == generation else { return }
++            guard let self, self.activeSaveGeneration == generation else { completion(false); return }
+             self.activeSaveGeneration = nil
+             self.isSaving = false
++            let saved: Bool
+             switch result {
+             case .saved:
++                saved = true
+                 self.originalTextContent = currentContent
+                 self.isDirty = self.textContent != currentContent
+                 self.isFileUnavailable = false
+                 GlobalSearchCoordinator.shared.captureMarkdownPanel(self)
+             case .failed(let fileExists):
++                saved = false
+                 self.isFileUnavailable = !fileExists
+                 GlobalSearchCoordinator.shared.captureMarkdownPanel(self)
+             }
+             await self.loadFileContent(replacingDirtyContent: false).value
++            completion(saved)
+         }
+     }
+ 
+--- a/Sources/Panels/MarkdownPanelView.swift
++++ b/Sources/Panels/MarkdownPanelView.swift
+@@ -51,7 +51,7 @@
+ 
+             Divider()
+ 
+-            if panel.isFileUnavailable {
++            if panel.isFileUnavailable && !panel.isDirty {
+                 fileUnavailableView
+             } else {
+                 markdownBody
+--- a/Sources/Panels/FilePreviewTextEditor.swift
++++ b/Sources/Panels/FilePreviewTextEditor.swift
+@@ -425,10 +425,39 @@
+ 
+ 
+ final class SavingTextView: NSTextView {
+-    weak var vim: FileEditorVim?
++    weak var vim: FileEditorVim? {
++        didSet { if oldValue !== vim { invalidateVimCursor() } }
++    }
++
++    override var shouldDrawInsertionPoint: Bool {
++        if vim?.drawsCursor(in: self) == true { return false }
++        return super.shouldDrawInsertionPoint
++    }
++
++    @objc private func invalidateVimCursor() {
++        updateInsertionPointStateAndRestartTimer(true)
++        FilePreviewEditorChromeOverlay.installed(in: self)?.needsDisplay = true
++    }
++
++    override func becomeFirstResponder() -> Bool {
++        let accepted = super.becomeFirstResponder()
++        if accepted { invalidateVimCursor() }
++        return accepted
++    }
+ 
+     override func keyDown(with event: NSEvent) {
+-        if vim?.handle(event, in: self, save: { [weak self] in _ = self?.panel?.saveTextContent() }) == true { return }
++        if let vim {
++            let previousMode = vim.mode
++            let handled = vim.handle(event, in: self) { action in
++                if let document = panel as? any HostedVimDocument {
++                    vim.execute(action, on: document, editable: isEditable)
++                } else if action == .write, isEditable {
++                    panel?.saveTextContent()
++                }
++            }
++            if previousMode != vim.mode { invalidateVimCursor() }
++            if handled { return }
++        }
+         super.keyDown(with: event)
+     }
+ 
+@@ -492,14 +521,26 @@
+ 
+     override func viewDidMoveToWindow() {
+         super.viewDidMoveToWindow()
++        let center = NotificationCenter.default
++        for notification in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
++            center.removeObserver(self, name: notification, object: nil)
++            if let window {
++                center.addObserver(self, selector: #selector(windowKeyChanged(_:)), name: notification, object: window)
++            }
++        }
+         clearPendingShortcutChordPrefixes()
+         applyFilePreviewTextEditorInsets()
+         panel?.retryPendingFocus()
+     }
+ 
++    @objc private func windowKeyChanged(_ notification: Notification) {
++        invalidateVimCursor()
++    }
++
+     override func resignFirstResponder() -> Bool {
+         let didResign = super.resignFirstResponder()
+         if didResign {
++            invalidateVimCursor()
+             vim?.cancelPending()
+             clearPendingShortcutChordPrefixes()
+         }
+--- a/Sources/Panels/FilePreviewEditorChromeOverlay.swift
++++ b/Sources/Panels/FilePreviewEditorChromeOverlay.swift
+@@ -35,6 +35,9 @@
+                 layoutManager: layoutManager,
+                 textContainer: textContainer
+             )
++        }
++        if let editor = textView as? SavingTextView {
++            editor.vim?.drawCursor(in: editor, dirtyRect: dirtyRect)
+         }
+     }
+ 
+--- a/Resources/Localizable.xcstrings
++++ b/Resources/Localizable.xcstrings
+@@ -226237,6 +226237,354 @@
+         }
+       }
+     },
++    "fileEditor.vim.closeFailed": {
++      "localizations": {
++        "en": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "Could not close this tab."
++          }
++        },
++        "ja": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "このタブを閉じられませんでした。"
++          }
++        },
++        "de": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "Dieser Tab konnte nicht geschlossen werden."
++          }
++        },
++        "fr": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "Impossible de fermer cet onglet."
++          }
++        },
++        "es": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "No se pudo cerrar esta pestaña."
++          }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "تعذّر إغلاق علامة التبويب."
++          }
++        },
++        "ko": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "이 탭을 닫을 수 없습니다."
++          }
++        },
++        "zh-Hant": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "無法關閉此分頁。"
++          }
++        },
++        "zh-Hans": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "无法关闭此标签页。"
++          }
++        }
++      }
++    },
++    "fileEditor.vim.readOnly": {
++      "localizations": {
++        "en": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "This file is read-only."
++          }
++        },
++        "ja": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "このファイルは読み取り専用です。"
++          }
++        },
++        "de": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "Diese Datei ist schreibgeschützt."
++          }
++        },
++        "fr": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "Ce fichier est en lecture seule."
++          }
++        },
++        "es": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "Este archivo es de solo lectura."
++          }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "هذا الملف للقراءة فقط."
++          }
++        },
++        "ko": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "읽기 전용 파일입니다."
++          }
++        },
++        "zh-Hant": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "此檔案為唯讀。"
++          }
++        },
++        "zh-Hans": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "此文件为只读。"
++          }
++        }
++      }
++    },
++    "fileEditor.vim.saveFailed": {
++      "localizations": {
++        "en": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "Could not save the file."
++          }
++        },
++        "ja": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "ファイルを保存できませんでした。"
++          }
++        },
++        "de": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "Die Datei konnte nicht gespeichert werden."
++          }
++        },
++        "fr": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "Impossible d’enregistrer le fichier."
++          }
++        },
++        "es": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "No se pudo guardar el archivo."
++          }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "تعذّر حفظ الملف."
++          }
++        },
++        "ko": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "파일을 저장할 수 없습니다."
++          }
++        },
++        "zh-Hant": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "無法儲存檔案。"
++          }
++        },
++        "zh-Hans": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "无法保存文件。"
++          }
++        }
++      }
++    },
++    "fileEditor.vim.saving": {
++      "localizations": {
++        "en": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "A save is in progress."
++          }
++        },
++        "ja": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "保存中です。"
++          }
++        },
++        "de": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "Speichervorgang läuft."
++          }
++        },
++        "fr": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "Enregistrement en cours."
++          }
++        },
++        "es": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "Guardando."
++          }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "جارٍ الحفظ."
++          }
++        },
++        "ko": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "저장 중입니다."
++          }
++        },
++        "zh-Hant": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "正在儲存。"
++          }
++        },
++        "zh-Hans": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "正在保存。"
++          }
++        }
++      }
++    },
++    "fileEditor.vim.search": {
++      "localizations": {
++        "en": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "Find in file"
++          }
++        },
++        "ja": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "ファイル内を検索"
++          }
++        },
++        "de": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "In Datei suchen"
++          }
++        },
++        "fr": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "Rechercher dans le fichier"
++          }
++        },
++        "es": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "Buscar en el archivo"
++          }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "البحث في الملف"
++          }
++        },
++        "ko": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "파일에서 찾기"
++          }
++        },
++        "zh-Hant": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "在檔案中尋找"
++          }
++        },
++        "zh-Hans": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "在文件中查找"
++          }
++        }
++      }
++    },
++    "fileEditor.vim.unsaved": {
++      "localizations": {
++        "en": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "Unsaved changes. Use :wq to save or :q! to discard."
++          }
++        },
++        "ja": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "未保存の変更があります。:wq で保存して閉じるか、:q! で破棄してください。"
++          }
++        },
++        "de": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "Ungespeicherte Änderungen. :wq speichert, :q! verwirft sie."
++          }
++        },
++        "fr": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "Modifications non enregistrées. :wq pour enregistrer, :q! pour abandonner."
++          }
++        },
++        "es": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "Cambios sin guardar. Usa :wq para guardar o :q! para descartar."
++          }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "تغييرات غير محفوظة. استخدم ‎:wq للحفظ أو ‎:q! للتجاهل."
++          }
++        },
++        "ko": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "저장하지 않은 변경 사항이 있습니다. :wq로 저장하거나 :q!로 버리세요."
++          }
++        },
++        "zh-Hant": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "有未儲存的變更。使用 :wq 儲存或 :q! 捨棄。"
++          }
++        },
++        "zh-Hans": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "有未保存的更改。使用 :wq 保存或 :q! 放弃。"
++          }
++        }
++      }
++    },
+     "fileExplorer.search.noMatches": {
+       "extractionState": "manual",
+       "localizations": {

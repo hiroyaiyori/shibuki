@@ -1,0 +1,25 @@
+#!/bin/bash
+set -euo pipefail
+launcher=${1:?expected absolute path to sbk launcher}
+[[ "$launcher" == /* && -x "$launcher" ]] || { echo "sbk の実行ファイルを確認できません。 $launcher" >&2; exit 1; }
+dir=${2:-"$HOME/.local/bin"}
+mkdir -p "$dir"
+if [[ -L "$dir/sbk" && "$(readlink "$dir/sbk")" == "$launcher" ]]; then
+    :
+elif [[ ! -e "$dir/sbk" && ! -L "$dir/sbk" ]]; then
+    ln -s "$launcher" "$dir/sbk"
+elif [[ -L "$dir/sbk" ]] && cmp -s "$dir/sbk" "$launcher"; then
+    ln -shf "$launcher" "$dir/sbk"
+else
+    echo "同名のコマンドがあります。既存の $dir/sbk を残しました。shibuki の CLI は $launcher です。" >&2
+    exit 1
+fi
+# Only retire the known nmux launcher. Leave any independent command alone.
+if [[ -L "$dir/nmux" ]]; then
+    legacy=$(readlink "$dir/nmux")
+    if [[ "$legacy" == */nmux.app/Contents/Resources/bin/nmux && ! -e "$dir/nmux" ]] ||
+       [[ -f "$dir/nmux" && "$(/usr/bin/shasum -a 256 "$dir/nmux" | cut -d' ' -f1)" == d44eb07cf015e2605f4571355c17b555cb4e452858d463ed8cbb8a706051083f ]]; then
+        rm "$dir/nmux"
+    fi
+fi
+printf 'sbk: %s\n' "$dir/sbk"

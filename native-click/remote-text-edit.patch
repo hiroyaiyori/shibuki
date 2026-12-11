@@ -1,0 +1,320 @@
+--- a/Sources/FileExplorerStore.swift
++++ b/Sources/FileExplorerStore.swift
+@@ -826,7 +826,8 @@
+         private var terminationGate = ProcessTerminationGate()
+         private var cancelled = false
+ 
+-        init(connection: SSHFileExplorerConnection, command: String) {
++        init(connection: SSHFileExplorerConnection, command: String, input: FileHandle?) {
++            if let input { process.standardInput = input }
+             process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+             process.arguments = ProcessSSHFileExplorerTransport.sshArguments(connection: connection, command: command)
+             process.standardOutput = outPipe
+@@ -1000,9 +1001,10 @@
+ 
+     private static func runSSHProcess(
+         connection: SSHFileExplorerConnection,
+-        command: String
++        command: String,
++        input: FileHandle? = nil
+     ) async throws -> SSHCommandResult {
+-        let commandProcess = SSHCommandProcess(connection: connection, command: command)
++        let commandProcess = SSHCommandProcess(connection: connection, command: command, input: input)
+         let result = try await withTaskCancellationHandler {
+             try await withCheckedThrowingContinuation { continuation in
+                 DispatchQueue.global(qos: .userInitiated).async {
+--- a/Sources/Panels/FilePreviewPanel.swift
++++ b/Sources/Panels/FilePreviewPanel.swift
+@@ -1277,7 +1277,7 @@
+     var lastObservedFileState: FilePreviewFileState?
+     var isClosed = false
+     weak var textView: NSTextView? {
+-        didSet { if cloudPreviewLease != nil { textView?.isEditable = false } }
++        didSet { textView?.isEditable = canEditText }
+     }
+     var cloudPreviewRemotePath: String?
+     var cloudPreviewProviderIdentity: String?
+@@ -1286,7 +1286,9 @@
+         didSet {
+             cloudPreviewRemotePath = cloudPreviewLease?.remotePath
+             cloudPreviewProviderIdentity = cloudPreviewLease?.remoteIdentity
+-            if cloudPreviewLease != nil { textView?.isEditable = false }
++            remoteWriter = nil
++            remoteEditorProvider = nil
++            textView?.isEditable = canEditText
+         }
+     }
+     let focusCoordinator: FilePreviewFocusCoordinator
+@@ -1298,6 +1300,37 @@
+     private let modeLoadCoordinator = FilePreviewLatestLoadCoordinator<FilePreviewMode>()
+ 
+     @Published private(set) var documentPreview: FileDocumentPreview?
++    @Published private(set) var remoteEditError: String?
++    private var remoteWriter: RemoteTextWriter?
++    private var textIsLoaded = false
++
++    private var canEditText: Bool { cloudPreviewLease == nil || (remoteWriter != nil && textIsLoaded && !isFileUnavailable) }
++
++    func enableRemoteEditing(connection: SSHFileExplorerConnection, container: String?, provider: any RemoteFileExplorerProvider) {
++        guard let lease = cloudPreviewLease, lease.remoteIdentity == provider.remoteIdentity else { return }
++        remoteWriter = RemoteTextWriter(connection: connection, container: container)
++        textView?.isEditable = canEditText
++        remoteEditorProvider = provider
++    }
++
++    private var remoteEditorProvider: (any RemoteFileExplorerProvider)?
++
++    private func reloadEditableRemote(discardEdits: Bool) {
++        guard !isSaving, discardEdits || !isDirty, let lease = cloudPreviewLease, let remoteEditorProvider else { return }
++        let revision = textContentRevision
++        Task {
++            do {
++                try await lease.refresh(using: remoteEditorProvider)
++                guard !isClosed, cloudPreviewLease === lease, !isSaving, textContentRevision == revision else { return }
++                if discardEdits { await loadTextContent().value } else { await reloadFromDisk().value }
++            } catch { remoteEditError = error.localizedDescription }
++        }
++    }
++
++    func revertText() {
++        guard !isSaving else { return }
++        if remoteWriter != nil { reloadEditableRemote(discardEdits: true) } else { loadTextContent() }
++    }
+ 
+     var documentFormat: FileDocumentFormat? {
+         guard previewMode == .text, !isFileUnavailable else { return nil }
+@@ -1399,7 +1432,11 @@
+         focusCoordinator.unregisterAll()
+     }
+ 
+-    func refreshRemotePreview() { if let remotePreviewRefresh { remotePreviewRefresh() } else { _ = reloadFromDisk() } }
++    func refreshRemotePreview() {
++        if remoteWriter != nil { reloadEditableRemote(discardEdits: false) }
++        else if let remotePreviewRefresh { remotePreviewRefresh() }
++        else { _ = reloadFromDisk() }
++    }
+ 
+     func readSurfaceSelection() async -> SurfaceSelectionReadResult {
+         if let documentPreview {
+@@ -1446,7 +1483,7 @@
+     }
+ 
+     func handleDroppedFileURLsAsText(_ urls: [URL]) -> Bool {
+-        guard cloudPreviewLease == nil, previewMode == .text, let textView else { return false }
++        guard canEditText, previewMode == .text, let textView else { return false }
+         let text = TerminalImageTransferPlanner.insertedText(forFileURLs: urls)
+         guard !text.isEmpty else { return false }
+         textView.window?.makeFirstResponder(textView)
+@@ -1540,7 +1577,7 @@
+     }
+ 
+     func updateTextContent(_ nextContent: String) {
+-        guard cloudPreviewLease == nil else { return }
++        guard canEditText else { return }
+         guard replaceTextContentIfChanged(nextContent) else { return }
+         setTabMetadataDirtyState(nextContent != originalTextContent)
+     }
+@@ -1637,11 +1674,13 @@
+         }
+         let fileURL = fileURL
+         let textLoader = textLoader
++        let revision = textContentRevision
+ 
+         return textLoadCoordinator.submit(load: {
+             await textLoader(fileURL)
+         }) { [weak self] result in
+             guard let self, self.previewMode == .text else { return }
++            if self.remoteWriter != nil && self.textContentRevision != revision { return }
+             self.applyTextLoadResult(result, replacingDirtyContent: replacingDirtyContent)
+         }
+     }
+@@ -1650,8 +1689,11 @@
+         _ result: FilePreviewTextLoader.Result,
+         replacingDirtyContent: Bool
+     ) {
++        if remoteWriter != nil && (isSaving || (!replacingDirtyContent && isDirty)) { return }
++        defer { textView?.isEditable = canEditText }
+         switch result {
+         case .unavailable:
++            textIsLoaded = false
+             guard replacingDirtyContent || !isDirty else {
+                 isFileUnavailable = true
+                 return
+@@ -1662,6 +1704,8 @@
+             isFileUnavailable = true
+             return
+         case .loaded(let content, let encoding):
++            textIsLoaded = true
++            remoteEditError = nil
+             if !replacingDirtyContent && isDirty {
+                 originalTextContent = content
+                 textEncoding = encoding
+@@ -1679,7 +1723,7 @@
+ 
+     @discardableResult
+     func saveTextContent() -> Task<Void, Never>? {
+-        guard cloudPreviewLease == nil else { return nil }
++        guard canEditText else { return nil }
+         guard previewMode == .text else { return nil }
+         guard !isSaving else { return nil }
+         let currentContent = textView?.string ?? textContent
+@@ -1697,6 +1741,22 @@
+         activeSaveGeneration = generation
+         let fileURL = fileURL
+         let encoding = textEncoding
++        if let lease = cloudPreviewLease, let remoteWriter {
++            let original = originalTextContent
++            remoteEditError = nil
++            return Task { [weak self] in
++                do {
++                    try await remoteWriter.save(lease: lease, original: original, edited: currentContent, encoding: encoding)
++                    guard let self, !self.isClosed, self.activeSaveGeneration == generation else { return }
++                    self.originalTextContent = currentContent
++                    self.setTabMetadataDirtyState(self.textContent != currentContent)
++                } catch {
++                    self?.remoteEditError = error.localizedDescription
++                }
++                self?.activeSaveGeneration = nil
++                self?.isSaving = false
++            }
++        }
+         let textSaver = textSaver
+         let fileContentChangeCoordinator = fileContentChangeCoordinator
+         let fileContentObservationID = fileContentObservationID
+@@ -1792,6 +1852,10 @@
+         VStack(spacing: 0) {
+             if panel.previewMode != .pdf || panel.isFileUnavailable {
+                 header
++                if let message = panel.remoteEditError {
++                    Text(message).font(.caption).foregroundStyle(.red).textSelection(.enabled)
++                        .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 8)
++                }
+                 Divider()
+             }
+             content(previewRevision: panel.previewRevisionState.value)
+@@ -1814,7 +1878,7 @@
+     private var header: some View {
+         PanelFilePathHeader(
+             iconSystemName: panel.displayIcon ?? "doc.viewfinder",
+-            filePath: panel.filePath,
++            filePath: panel.cloudPreviewRemotePath ?? panel.filePath,
+             foregroundColor: themeForegroundColor
+         ) {
+             if let format = panel.documentFormat {
+@@ -1825,8 +1889,8 @@
+                 PanelHeaderIconButton(
+                     systemName: "arrow.counterclockwise",
+                     label: String(localized: "filePreview.revert", defaultValue: "Revert"),
+-                    isDisabled: !panel.isDirty,
+-                    action: { panel.loadTextContent() }
++                    isDisabled: !panel.isDirty || panel.isSaving,
++                    action: { panel.revertText() }
+                 )
+ 
+                 PanelHeaderIconButton(
+--- a/Sources/FileExplorerPreviewCoordinator.swift
++++ b/Sources/FileExplorerPreviewCoordinator.swift
+@@ -73,6 +73,9 @@
+                             on: panel, workspace: workspace,
+                             isCurrent: isCurrent, provider: remote, vmID: nil, target: nil
+                         )
++                        if let ssh = remote as? SSHFileExplorerProvider {
++                            panel.enableRemoteEditing(connection: ssh.connection, container: nil, provider: ssh)
++                        }
+                         workspace.handKeyboardFocusFromRightSidebarAfterFileOpen(to: panel)
+                     }
+                 }
+@@ -107,7 +110,7 @@
+         guard let lease = existing.cloudPreviewLease else { return false }
+         guard !existing.isClosed else { return true }
+         try validate()
+-        try await lease.refresh(using: provider)
++        if !existing.isDirty && !existing.isSaving { try await lease.refresh(using: provider) }
+         guard isCurrent(), store.resourceContextID == context, !existing.isClosed,
+               workspace.panels[existing.id] != nil else { return true }
+         try validate()
+--- a/Resources/Localizable.xcstrings
++++ b/Resources/Localizable.xcstrings
+@@ -241067,6 +241067,24 @@
+         }
+       }
+     },
++    "filePreview.remoteSave.changed": {
++      "localizations": {
++        "en": { "stringUnit": { "state": "translated", "value": "The remote file changed. Your edits are still open." } },
++        "ja": { "stringUnit": { "state": "translated", "value": "接続先のファイルが変更されています。編集中の内容はこのタブに残っています。" } }
++      }
++    },
++    "filePreview.remoteSave.busy": {
++      "localizations": {
++        "en": { "stringUnit": { "state": "translated", "value": "Another save is in progress. Try saving again." } },
++        "ja": { "stringUnit": { "state": "translated", "value": "別の保存処理が進行中です。もう一度保存してください。" } }
++      }
++    },
++    "filePreview.remoteSave.notWritable": {
++      "localizations": {
++        "en": { "stringUnit": { "state": "translated", "value": "The remote path must be an existing writable regular file." } },
++        "ja": { "stringUnit": { "state": "translated", "value": "保存先は書き込み可能な通常ファイルを指定してください。" } }
++      }
++    },
+     "markdown.mode.source": {
+       "localizations": {
+         "en": { "stringUnit": { "state": "translated", "value": "Source" } },
+--- a/Sources/CloudFilePreviewCache.swift
++++ b/Sources/CloudFilePreviewCache.swift
+@@ -93,10 +93,10 @@
+             try await provider.downloadFile(path: path, to: temporary)
+             try Task.checkCancellation()
+             try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: temporary.path)
+-            if FileManager.default.fileExists(atPath: destination.path) {
+-                _ = try FileManager.default.replaceItemAt(destination, withItemAt: temporary)
+-            } else {
+-                try FileManager.default.moveItem(at: temporary, to: destination)
++            // Both files are private, read-only snapshots in the same cache directory.
++            // Swap the directory entry without asking Foundation to rewrite file metadata.
++            guard Darwin.rename(temporary.path, destination.path) == 0 else {
++                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+             }
+         }
+         refreshTasks[destination] = task
+--- a/cmuxTests/CloudFileExplorerBehaviorTests.swift
++++ b/cmuxTests/CloudFileExplorerBehaviorTests.swift
+@@ -186,6 +186,38 @@
+     }
+ 
+     @Test
++    func refreshReplacesReadOnlySnapshotAndKeepsLastSuccessfulDownload() async throws {
++        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
++        defer { try? FileManager.default.removeItem(at: directory) }
++        let runner = CloudFileExplorerCommandRunnerFixture()
++        let provider = CloudVMFileExplorerProvider(
++            vmID: "test", displayTarget: "test", isAvailable: true, commandRunner: runner
++        )
++        func respond(with text: String) {
++            let payload = Data(text.utf8).base64EncodedString()
++            runner.responses = [{ _ in VMExecResult(exitCode: 0, stdout: payload, stderr: "") }]
++        }
++        let cache = CloudFilePreviewCache(directory: directory)
++        respond(with: "original")
++        let lease = try await cache.materialize(path: "/tmp/preview.html", provider: provider)
++        for revision in ["second", "third"] {
++            respond(with: revision)
++            try await lease.refresh(using: provider)
++            let bytes = try Data(contentsOf: lease.url)
++            let attributes = try FileManager.default.attributesOfItem(atPath: lease.url.path)
++            #expect(bytes == Data(revision.utf8))
++            #expect(attributes[.posixPermissions] as? Int == 0o400)
++        }
++        runner.responses = [{ _ in VMExecResult(exitCode: 74, stdout: "", stderr: "disconnected") }]
++        await #expect(throws: FileExplorerError.self) {
++            try await lease.refresh(using: provider)
++        }
++        let lastGood = try Data(contentsOf: lease.url)
++        #expect(lastGood == Data("third".utf8))
++    }
++
++    @Test
+     func cloudDirectoryErrorsDoNotBecomeEmptyLocalResults() async throws {
+         let runner = CloudFileExplorerCommandRunnerFixture()
+         runner.responses = [{ _ in VMExecResult(exitCode: 74, stdout: "", stderr: "disconnected") }]

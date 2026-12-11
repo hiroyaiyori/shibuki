@@ -1,0 +1,3902 @@
+diff --git a/server/config.ts b/server/config.ts
+index 8876e2f..3ec052b 100644
+--- a/server/config.ts
++++ b/server/config.ts
+@@ -1,3 +1,4 @@
++import { ContainerWorktree } from './services/container'
+ import { homedir } from 'node:os'
+ import { join } from 'node:path'
+ import { z } from 'zod/v4'
+@@ -101,9 +102,12 @@ export const allowedOrigins = parseAllowedOrigins(config.GIT_GRAPH_ALLOWED_ORIGI
+ // The repositories every request's identifier is resolved against. Built at
+ // startup, so a missing root or an unreadable/malformed repositories file fails
+ // the boot, not a request.
+-export const servedRepositories: RepositorySet =
++export const containerWorktree = process.env.GIT_GRAPH_CONTAINER === undefined ? undefined
++  : new ContainerWorktree(process.env.GIT_GRAPH_CONTAINER, config.GIT_GRAPH_ROOT, process.env.GIT_GRAPH_VIEW_TOKEN ?? '',
++      process.env.GIT_GRAPH_CONTAINER_REPOSITORIES)
++export const servedRepositories: RepositorySet = containerWorktree?.repositories() ?? (
+   config.GIT_GRAPH_REPOSITORIES_FILE !== ''
+     ? createListedRepositorySet(config.GIT_GRAPH_REPOSITORIES_FILE)
+-    : createServedRootRepositorySet(config.GIT_GRAPH_ROOT)
++    : createServedRootRepositorySet(config.GIT_GRAPH_ROOT))
+ 
+ export const isDev = config.NODE_ENV !== 'production'
+diff --git a/server/index.ts b/server/index.ts
+index 7330f8c..4a9f30f 100644
+--- a/server/index.ts
++++ b/server/index.ts
+@@ -1,8 +1,10 @@
++import { existsSync, readFileSync } from 'node:fs'
++import { createHash } from 'node:crypto'
+ import { join, resolve } from 'node:path'
+ import { Elysia } from 'elysia'
+ import { openapi } from '@elysiajs/openapi'
+ import { z } from 'zod/v4'
+-import { additionalAllowedHosts, allowedOrigins, config, isDev, servedRepositories } from './config'
++import { containerWorktree, additionalAllowedHosts, allowedOrigins, config, isDev, servedRepositories } from './config'
+ import { createBindExposurePolicy } from './services/bind-exposure'
+ import { serveClientAsset } from './services/client-assets'
+ import { listenWithStrategy } from './services/listen'
+@@ -18,6 +20,8 @@ import { gitRoutes } from './routes/git'
+ 
+ const SERVICE_NAME = 'git-graph'
+ const SERVICE_VERSION = '0.2.0'
++const clientIndex = resolve(import.meta.dir, '../client/index.html')
++const clientBuild = existsSync(clientIndex) ? createHash('sha256').update(readFileSync(clientIndex)).digest('hex') : null
+ 
+ // Captured once at module load, so `/api/status` can report how long this
+ // process has been serving. Reported as an ISO string and a derived uptime.
+@@ -29,6 +33,15 @@ const processStartedAt = new Date()
+ // Set the moment `listenWithStrategy` returns, below.
+ let boundPort = config.PORT
+ 
++// Container viewers are launched per workspace and worktree. Release them after the tabs
++// stop using the service.
++let lastContainerRequest = Date.now()
++if (containerWorktree) {
++  setInterval(() => {
++    if (Date.now() - lastContainerRequest >= 30 * 60_000) process.exit(0)
++  }, 30_000).unref()
++}
++
+ // Per ADR-0020, discovery URLs must be absolute. The forwarded-* headers a proxy
+ // sets are honoured only where they name a host the server answers for; see
+ // services/public-origin.ts.
+@@ -53,6 +66,12 @@ const app = new Elysia({ nativeStaticResponse: false })
+   // DNS-rebound page gets nothing — not the docs, not a git read, not a
+   // checkout. Mounted first; see routes/trusted-host.ts.
+   .use(trustedHostPlugin({ additionalAllowedHosts }))
++  .onRequest(({ request, set }) => {
++    if (!containerWorktree) return
++    set.headers['referrer-policy'] = 'no-referrer'
++    if (!containerWorktree.permits(request)) return new Response(null, { status: 404 })
++    lastContainerRequest = Date.now()
++  })
+   // The embedding seam: CORS for exactly the origins in GIT_GRAPH_ALLOWED_ORIGINS
+   // (none by default). After the Host guard, so a rebound name is refused first.
+   // See routes/cors.ts.
+@@ -127,6 +146,12 @@ const app = new Elysia({ nativeStaticResponse: false })
+       return {
+         name: SERVICE_NAME,
+         version: SERVICE_VERSION,
++        clientBuild,
++        liveHistory: true,
++        fetchOnReload: true,
++        fullContainerGraph: true,
++        containerRepositoryHistory: Boolean(containerWorktree?.repositoriesFile),
++        container: containerWorktree?.id ?? null,
+         pid: process.pid,
+         uptimeSeconds: Math.max(0, Math.round((now.getTime() - processStartedAt.getTime()) / 1000)),
+         startedAt: processStartedAt.toISOString(),
+diff --git a/server/routes/discovery.schema.ts b/server/routes/discovery.schema.ts
+index cc1f667..39a2b95 100644
+--- a/server/routes/discovery.schema.ts
++++ b/server/routes/discovery.schema.ts
+@@ -21,6 +21,12 @@ export type HealthResponse = z.infer<typeof HealthResponseSchema>
+ export const StatusResponseSchema = z.object({
+   name: z.string().default('git-graph').describe('Service name.'),
+   version: z.string().default('0.2.0').describe('Service version.'),
++  clientBuild: z.string().nullable().optional().describe('Fingerprint of the packaged client loaded at startup.'),
++  liveHistory: z.boolean().default(false).describe('Supports live history and working-tree revision checks.'),
++  containerRepositoryHistory: z.boolean().default(false).describe('The active container viewer reads its saved repository list.'),
++  fullContainerGraph: z.boolean().default(false).describe('Supports the full viewer for a container worktree.'),
++  container: z.string().nullable().default(null).describe('Container ID for a container worktree.'),
++  fetchOnReload: z.boolean().default(false).describe('Fetches the selected repository on an explicit graph reload.'),
+   pid: z.number().int().default(0).describe('Process id of the running server.'),
+   uptimeSeconds: z
+     .number()
+diff --git a/server/routes/git.ts b/server/routes/git.ts
+index f8bb78d..f6126c2 100644
+--- a/server/routes/git.ts
++++ b/server/routes/git.ts
+@@ -1,5 +1,5 @@
+ import { Elysia } from 'elysia'
+-import { additionalAllowedHosts, allowedOrigins, servedRepositories } from '../config'
++import { containerWorktree, additionalAllowedHosts, allowedOrigins, servedRepositories } from '../config'
+ import { checkMutationRequest } from '../services/mutation-guard'
+ import {
+   createGitService,
+@@ -27,6 +27,7 @@ import {
+   CompareSummarySchema,
+   FileDiffQuerySchema,
+   FileDiffSchema,
++  FetchResultSchema,
+   GitErrorSchema,
+   MergeErrorSchema,
+   MergePreviewQuerySchema,
+@@ -35,6 +36,7 @@ import {
+   MergeResultSchema,
+   type MergeFailureReason,
+   RepositoryListSchema,
++  RepositoryRevisionSchema,
+   WorkingFileDiffQuerySchema,
+   WorkingTreeQuerySchema,
+   WorkingTreeSchema,
+@@ -42,7 +44,7 @@ import {
+ 
+ // Created at startup so a bad GIT_GRAPH_ROOT or repositories file crashes the
+ // boot, not a request.
+-const gitService = createGitService({ repositories: servedRepositories })
++const gitService = createGitService({ repositories: servedRepositories, container: containerWorktree })
+ 
+ function failureStatusAndMessage(
+   reason: ReadCommitLogFailureReason,
+@@ -55,6 +57,8 @@ function failureStatusAndMessage(
+         statusCode: 404,
+         message: `no such repository among those served: ${repositoryIdentifier || '(root)'}`,
+       }
++    case 'unknown-ref':
++      return { statusCode: 404, message: detail || 'Unknown branch' }
+     case 'git-failed':
+       return { statusCode: 500, message: `git log failed: ${detail || 'unknown error'}` }
+   }
+@@ -244,7 +248,7 @@ export const gitRoutes = new Elysia()
+   .get(
+     '/api/git/log',
+     async ({ query, status }) => {
+-      const result = await gitService.readCommitLog(query.repo, { limit: query.limit })
++      const result = await gitService.readCommitLog(query.repo, { limit: query.limit, branches: query.branches?.split('\n').filter(Boolean), showRemotes: query.remotes !== 'hide' })
+       if (!result.ok) {
+         const { statusCode, message } = failureStatusAndMessage(result.reason, query.repo, result.detail)
+         return status(statusCode, { error: message })
+@@ -262,7 +266,7 @@ export const gitRoutes = new Elysia()
+         tags: ['git'],
+         summary: 'Read a commit log',
+         description:
+-          'Runs `git log --all --topo-order` in the identified repository and returns the parsed ' +
++          'Runs `git log --all --date-order` in the identified repository and returns the parsed ' +
+           'commits — children before all of their parents, which is the order the graph layout ' +
+           'requires. Identifiers not present in the repository listing are rejected with 404.',
+       },
+@@ -375,7 +379,7 @@ export const gitRoutes = new Elysia()
+   .get(
+     '/api/git/compare',
+     async ({ query, status }) => {
+-      const result = await gitService.readCompareSummary(query.repo, query.head, query.base)
++      const result = await gitService.readCompareSummary(query.repo, query.head, query.base, query.mode)
+       if (!result.ok) {
+         const { statusCode, message } = compareFailureStatusAndMessage(
+           result.reason,
+@@ -410,7 +414,7 @@ export const gitRoutes = new Elysia()
+   .get(
+     '/api/git/compare/diff',
+     async ({ query, status }) => {
+-      const result = await gitService.readCompareFileDiff(query.repo, query.head, query.base, query.path)
++      const result = await gitService.readCompareFileDiff(query.repo, query.head, query.base, query.path, query.mode)
+       if (!result.ok) {
+         const { statusCode, message } = compareFailureStatusAndMessage(
+           result.reason,
+@@ -443,6 +447,40 @@ export const gitRoutes = new Elysia()
+       },
+     },
+   )
++  .get(
++    '/api/git/revision',
++    async ({ query, set, status }) => {
++      set.headers['cache-control'] = 'no-store'
++      const revision = await gitService.readRevision(query.repo)
++      return revision ?? status(404, { error: 'unknown repository' })
++    },
++    {
++      query: WorkingTreeQuerySchema,
++      response: { 200: RepositoryRevisionSchema, 404: GitErrorSchema },
++      detail: { tags: ['git'], summary: 'Read history and working tree change tokens' },
++    },
++  )
++  .post(
++    '/api/git/fetch',
++    async ({ body, request, server, status }) => {
++      if (server && 'timeout' in server && typeof server.timeout === 'function') server.timeout(request, 60)
++      try {
++        if (!await gitService.fetchRemote(body.repo)) return status(404, { error: 'unknown repository' })
++        return { ok: true as const }
++      } catch {
++        return status(502, { error: 'Git fetch failed. Showing local history.' })
++      }
++    },
++    {
++      body: WorkingTreeQuerySchema,
++      beforeHandle({ request, status }) {
++        const verdict = checkMutationRequest(request.headers, { additionalAllowedHosts, allowedOrigins })
++        if (!verdict.ok) return status(403, { error: verdict.reason })
++      },
++      response: { 200: FetchResultSchema, 403: GitErrorSchema, 404: GitErrorSchema, 502: GitErrorSchema },
++      detail: { tags: ['git'], summary: 'Fetch the selected repository before reloading its graph' },
++    },
++  )
+   .get(
+     '/api/git/working',
+     async ({ query, status }) => {
+diff --git a/server/services/git.test.ts b/server/services/git.test.ts
+index b937e31..a7de528 100644
+--- a/server/services/git.test.ts
++++ b/server/services/git.test.ts
+@@ -1266,3 +1266,58 @@ describe('merge', () => {
+     })
+   })
+ })
++
++describe('filtered graph and commit comparisons', () => {
++  const service = () => createGitService({ repositories: createServedRootRepositorySet(scratchRoot) })
++  test('walks the complete ancestry of each selected ref before applying the limit', async () => {
++    const selected = await service().readCommitLog('sample-repo', { branches: ['refs/heads/feature'], limit: 3 })
++    if (!selected.ok) throw Error('missing filtered log')
++    expect(selected.log.commits.map(c => c.subject)).toEqual(['feature work', 'second on main', 'root commit'])
++    expect(selected.log.truncated).toBe(false)
++    const union = await service().readCommitLog('sample-repo', { branches: ['refs/heads/main', 'refs/heads/feature'], limit: 3 })
++    expect(union.ok && union.log.truncated).toBe(true)
++    expect(await service().readCommitLog('sample-repo', { branches: ['refs/heads/missing'], limit: 5 })).toMatchObject({ ok: false, reason: 'unknown-ref' })
++  })
++
++  test('remote visibility excludes remote-only history and decorations, including a remote alias', async () => {
++    const name = 'remote-visibility'
++    const path = join(scratchRoot, name)
++    runGit(scratchRoot, 'init', '-b', 'main', path)
++    runGit(path, 'commit', '--allow-empty', '-m', 'shared')
++    runGit(path, 'remote', 'add', 'origin', '/unused')
++    runGit(path, 'checkout', '--detach')
++    runGit(path, 'commit', '--allow-empty', '-m', 'only on remote')
++    runGit(path, 'update-ref', 'refs/remotes/origin/topic', 'HEAD')
++    runGit(path, 'update-ref', 'refs/remotes/origin/main', 'main')
++    runGit(path, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main')
++    runGit(path, 'checkout', 'main')
++    const branches = await service().readBranches(name)
++    expect(branches.ok && branches.branches.remoteBranches).toEqual(['origin/main', 'origin/topic'])
++    const local = await service().readCommitLog(name, { limit: 10, showRemotes: false })
++    expect(local.ok && local.log.commits.map(c => c.subject)).toEqual(['shared'])
++    expect(local.ok && local.log.commits[0]!.refs).toEqual(['HEAD -> main'])
++    const remote = await service().readCommitLog(name, { limit: 10, branches: ['refs/remotes/origin/topic'] })
++    expect(remote.ok && remote.log.commits.map(c => c.subject)).toEqual(['only on remote', 'shared'])
++  })
++
++  test('compares the two selected trees directly, in click order, including diverged branches', async () => {
++    const name = 'compare-commits'
++    const path = join(scratchRoot, name)
++    runGit(scratchRoot, 'init', '-b', 'main', path)
++    runGit(path, 'commit', '--allow-empty', '-m', 'base')
++    runGit(path, 'branch', 'other')
++    for (const branch of ['main', 'other']) {
++      runGit(path, 'checkout', branch)
++      writeFileSync(join(path, 'file.txt'), branch + '\n')
++      runGit(path, 'add', 'file.txt')
++      runGit(path, 'commit', '-m', branch)
++    }
++    const sha = (ref: string) => Bun.spawnSync(['git', '-C', path, 'rev-parse', ref]).stdout.toString().trim()
++    const left = sha('main'), right = sha('other')
++    const result = await service().readCompareSummary(name, right, left, 'commits')
++    expect(result.ok && result.summary.files[0]).toMatchObject({ path: 'file.txt', status: 'modified' })
++    const file = await service().readCompareFileDiff(name, right, left, 'file.txt', 'commits')
++    expect(file.ok && file.diff).toMatchObject({ oldSource: 'main\n', newSource: 'other\n' })
++    expect((await service().readCompareSummary(name, 'main', left, 'commits')).ok).toBe(false)
++  })
++})
+diff --git a/server/services/git.ts b/server/services/git.ts
+index d8b769e..f5ed095 100644
+--- a/server/services/git.ts
++++ b/server/services/git.ts
+@@ -1,3 +1,7 @@
++import { collectCommand, type ContainerWorktree } from './container'
++import { repositoryRevision } from './repository-revision'
++import { execFile } from 'node:child_process'
++import { promisify } from 'node:util'
+ import { isAbsolute, join } from 'node:path'
+ import { COMMIT_LOG_ARGUMENTS, parseGitLog } from '../../shared/gitLog'
+ import {
+@@ -55,7 +59,7 @@ import type {
+   WorkingTree,
+ } from '../../shared/git.schema'
+ 
+-export type ReadCommitLogFailureReason = 'unknown-repository' | 'git-failed'
++export type ReadCommitLogFailureReason = 'unknown-repository' | 'unknown-ref' | 'git-failed'
+ 
+ export type ReadCommitLogResult =
+   | { ok: true; log: CommitLog }
+@@ -152,7 +156,7 @@ const nonEmptyLines = (stdout: string) =>
+     .map((line) => line.trim())
+     .filter(Boolean)
+ 
+-export function createGitService({ repositories: repositorySet }: { repositories: RepositorySet }) {
++export function createGitService({ repositories: repositorySet, container }: { repositories: RepositorySet; container?: ContainerWorktree }) {
+   /** The served repositories as the listing route reports them (no disk paths). */
+   async function listRepositories(): Promise<RepositoryList> {
+     const { rootPath, repositories } = await repositorySet.list()
+@@ -173,17 +177,9 @@ export function createGitService({ repositories: repositorySet }: { repositories
+ 
+   /** Run git in a resolved repository and collect its output. */
+   async function runGit(repositoryPath: string, gitArguments: string[], { input }: { input?: string } = {}) {
+-    const gitProcess = Bun.spawn(['git', '-C', repositoryPath, ...gitArguments], {
+-      stdin: input === undefined ? 'ignore' : new TextEncoder().encode(input),
+-      stdout: 'pipe',
+-      stderr: 'pipe',
+-    })
+-    const [stdout, stderr, exitCode] = await Promise.all([
+-      new Response(gitProcess.stdout).text(),
+-      new Response(gitProcess.stderr).text(),
+-      gitProcess.exited,
+-    ])
+-    return { stdout, stderr, exitCode }
++    const command = container ? container.command(repositoryPath, ['git', ...gitArguments], input !== undefined)
++      : ['git', '-C', repositoryPath, ...gitArguments]
++    return collectCommand(command, input)
+   }
+ 
+   /**
+@@ -253,11 +249,11 @@ export function createGitService({ repositories: repositorySet }: { repositories
+ 
+   /**
+    * Read the commit history of one listed repository via `git log --all
+-   * --topo-order`.
++   * --date-order`.
+    */
+   async function readCommitLog(
+     repositoryIdentifier: string,
+-    { limit }: { limit: number },
++    { limit, branches = [], showRemotes = true }: { limit: number; branches?: string[]; showRemotes?: boolean },
+   ): Promise<ReadCommitLogResult> {
+     const repository = await resolveRepository(repositoryIdentifier)
+     if (!repository) return { ok: false, reason: 'unknown-repository' }
+@@ -265,8 +261,28 @@ export function createGitService({ repositories: repositorySet }: { repositories
+     // The log and the remote names are independent reads the same response
+     // needs, so they run as one round trip rather than back to back.
+     const repositoryPath = repository.absolutePath
++    const revisions: string[] = []
++    if (branches.length) {
++      const refs = await runGit(repositoryPath, ['for-each-ref', '--format=%(refname)%00%(objectname)', 'refs/heads', 'refs/remotes'])
++      if (refs.exitCode !== 0) return { ok: false, reason: 'git-failed', detail: refs.stderr.trim() }
++      const tips = new Map(nonEmptyLines(refs.stdout).map(line => {
++        const [name, hash] = line.split('\0')
++        return [name, hash] as const
++      }))
++      for (const name of branches) {
++        const hash = tips.get(name)
++        if (!hash || (!showRemotes && name.startsWith('refs/remotes/'))) {
++          return { ok: false, reason: 'unknown-ref', detail: `Branch no longer available: ${name}` }
++        }
++        revisions.push(hash)
++      }
++    } else {
++      if (!showRemotes) revisions.push('--exclude=refs/remotes/*')
++      revisions.push('--all')
++    }
++    const decoration = showRemotes ? [] : ['--decorate-refs-exclude=refs/remotes/*']
+     const [{ stdout, stderr, exitCode }, remotes] = await Promise.all([
+-      runGit(repositoryPath, [...COMMIT_LOG_ARGUMENTS, '-n', String(limit)]),
++      runGit(repositoryPath, [...COMMIT_LOG_ARGUMENTS, ...decoration, '-n', String(limit + 1), ...revisions, '--']),
+       readRemoteNames(repositoryPath),
+     ])
+ 
+@@ -285,7 +301,7 @@ export function createGitService({ repositories: repositorySet }: { repositories
+     const commits = parseGitLog(stdout)
+     return {
+       ok: true,
+-      log: { repository: repository.name, commits, remotes, truncated: commits.length >= limit },
++      log: { repository: repository.name, commits: commits.slice(0, limit), remotes, truncated: commits.length > limit },
+     }
+   }
+ 
+@@ -485,22 +501,24 @@ export function createGitService({ repositories: repositorySet }: { repositories
+   async function readBranchData(repositoryPath: string) {
+     const { stdout, stderr, exitCode } = await runGit(repositoryPath, [
+       'for-each-ref',
+-      `--format=%(refname)${FIELD_SEPARATOR}%(HEAD)`,
+-      'refs/heads',
++      `--format=%(refname)${FIELD_SEPARATOR}%(HEAD)${FIELD_SEPARATOR}%(symref)`,
++      'refs/heads', 'refs/remotes',
+     ])
+     if (exitCode !== 0) return { ok: false as const, detail: stderr.trim() }
+ 
++    const remoteBranches: string[] = []
+     const branchNames: string[] = []
+     let currentBranch: string | null = null
+     for (const line of nonEmptyLines(stdout)) {
+-      const [refName, headMarker] = line.split(FIELD_SEPARATOR)
++      const [refName, headMarker, symref] = line.split(FIELD_SEPARATOR)
++      if (refName?.startsWith('refs/remotes/') && !symref) remoteBranches.push(refName.slice('refs/remotes/'.length))
+       if (!refName?.startsWith(LOCAL_BRANCH_PREFIX)) continue
+       const name = refName.slice(LOCAL_BRANCH_PREFIX.length)
+       branchNames.push(name)
+       if (headMarker?.trim() === '*') currentBranch = name
+     }
+     const defaultBranch = await resolveDefaultBranch(repositoryPath, branchNames, currentBranch)
+-    return { ok: true as const, branchNames, currentBranch, defaultBranch }
++    return { ok: true as const, branchNames, currentBranch, defaultBranch, remoteBranches }
+   }
+ 
+   /** List the local branches of one listed repository, default branch first. */
+@@ -526,7 +544,7 @@ export function createGitService({ repositories: repositorySet }: { repositories
+ 
+     return {
+       ok: true,
+-      branches: { repository: repository.name, defaultBranch: data.defaultBranch, branches },
++      branches: { repository: repository.name, defaultBranch: data.defaultBranch, branches, remoteBranches: data.remoteBranches },
+     }
+   }
+ 
+@@ -536,11 +554,23 @@ export function createGitService({ repositories: repositorySet }: { repositories
+    * discipline the file-diff path uses — so only names git itself produced ever
+    * reach the shell. An empty base means "the default branch".
+    */
+-  async function resolveComparison(repositoryIdentifier: string, headRef: string, baseRef: string) {
++  async function resolveComparison(repositoryIdentifier: string, headRef: string, baseRef: string, mode: 'branches' | 'commits') {
+     const repository = await resolveRepository(repositoryIdentifier)
+     if (!repository) return { ok: false as const, reason: 'unknown-repository' as const }
+ 
+     const repositoryPath = repository.absolutePath
++    if (mode === 'commits') {
++      const isObjectId = (value: string) => /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(value)
++      if (!isObjectId(baseRef) || !isObjectId(headRef)) {
++        return { ok: false as const, reason: 'unknown-ref' as const, detail: 'Two full commit IDs are required.' }
++      }
++      const commits = await Promise.all([baseRef, headRef].map(hash =>
++        runGit(repositoryPath, ['rev-parse', '--verify', '--end-of-options', `${hash}^{commit}`])))
++      if (commits.some(result => result.exitCode !== 0)) {
++        return { ok: false as const, reason: 'unknown-ref' as const, detail: 'A selected commit is unavailable.' }
++      }
++      return { ok: true as const, repositoryPath, base: commits[0]!.stdout.trim(), head: commits[1]!.stdout.trim(), mergeBase: null }
++    }
+     const data = await readBranchData(repositoryPath)
+     if (!data.ok) return { ok: false as const, reason: 'git-failed' as const, detail: data.detail }
+ 
+@@ -567,8 +597,9 @@ export function createGitService({ repositories: repositorySet }: { repositories
+     repositoryIdentifier: string,
+     headRef: string,
+     baseRef: string,
++    mode: 'branches' | 'commits' = 'branches',
+   ): Promise<ReadCompareSummaryResult> {
+-    const comparison = await resolveComparison(repositoryIdentifier, headRef, baseRef)
++    const comparison = await resolveComparison(repositoryIdentifier, headRef, baseRef, mode)
+     if (!comparison.ok) return comparison
+ 
+     const { repositoryPath, base, head, mergeBase } = comparison
+@@ -601,8 +632,9 @@ export function createGitService({ repositories: repositorySet }: { repositories
+     headRef: string,
+     baseRef: string,
+     filePath: string,
++    mode: 'branches' | 'commits' = 'branches',
+   ): Promise<ReadCompareFileDiffResult> {
+-    const comparison = await resolveComparison(repositoryIdentifier, headRef, baseRef)
++    const comparison = await resolveComparison(repositoryIdentifier, headRef, baseRef, mode)
+     if (!comparison.ok) return comparison
+ 
+     const { repositoryPath, base, head, mergeBase } = comparison
+@@ -670,6 +702,7 @@ export function createGitService({ repositories: repositorySet }: { repositories
+ 
+   /** The worktree contents of one file, or null when it cannot be read as text. */
+   async function readWorktreeFile(repositoryPath: string, relativePath: string): Promise<string | null> {
++    if (container) return container.fileContents(repositoryPath, relativePath, MAX_FILE_DIFF_BYTES)
+     try {
+       return await Bun.file(join(repositoryPath, relativePath)).text()
+     } catch {
+@@ -964,6 +997,7 @@ export function createGitService({ repositories: repositorySet }: { repositories
+     const located = await runGit(repositoryPath, ['rev-parse', '--git-path', 'MERGE_HEAD'])
+     if (located.exitCode !== 0) return false
+     const mergeHeadPath = located.stdout.trim()
++    if (container) return (await collectCommand(container.command(repositoryPath, ['test', '-f', mergeHeadPath]))).exitCode === 0
+     return Bun.file(isAbsolute(mergeHeadPath) ? mergeHeadPath : join(repositoryPath, mergeHeadPath)).exists()
+   }
+ 
+@@ -1147,7 +1181,34 @@ export function createGitService({ repositories: repositorySet }: { repositories
+     }
+   }
+ 
++  const activeFetches = new Map<string, Promise<void>>()
++  async function fetchRemote(repositoryIdentifier: string) {
++    const repository = await resolveRepository(repositoryIdentifier)
++    if (!repository) return false
++    const directory = repository.absolutePath
++    let pending = activeFetches.get(directory)
++    if (!pending) {
++      const fetchArgs = ['-c', 'credential.interactive=false', 'fetch', '--quiet']
++      const [executable, ...args] = container ? container.fetchCommand(directory, ['git', ...fetchArgs])
++        : ['git', '-C', directory, ...fetchArgs]
++      pending = promisify(execFile)(executable, args, {
++        env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: 'false', SSH_ASKPASS: 'false' },
++        timeout: 45000,
++      }).then(() => {}).finally(() => activeFetches.delete(directory))
++      activeFetches.set(directory, pending)
++    }
++    await pending
++    return true
++  }
++
++  async function readRevision(repositoryIdentifier: string) {
++    const repository = await resolveRepository(repositoryIdentifier)
++    return repository ? repositoryRevision(repository.absolutePath, runGit, container?.dirtyFileStamps.bind(container)) : null
++  }
++
+   return {
++    fetchRemote,
++    readRevision,
+     listRepositories,
+     readCommitLog,
+     readCommitDetail,
+diff --git a/server/services/repository-revision.test.ts b/server/services/repository-revision.test.ts
+new file mode 100644
+index 0000000..71688fd
+--- /dev/null
++++ b/server/services/repository-revision.test.ts
+@@ -0,0 +1,60 @@
++import { test } from 'node:test'
++import assert from 'node:assert/strict'
++import { execFile } from 'node:child_process'
++import { promisify } from 'node:util'
++import { mkdtemp, rm, writeFile } from 'node:fs/promises'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
++import { repositoryRevision } from './repository-revision.ts'
++
++const exec = promisify(execFile)
++const git = async (dir: string, args: string[]) => ({
++  ...await exec('git', ['-C', dir, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
++    '-c', 'commit.gpgSign=false', ...args]), exitCode: 0,
++})
++
++test('detects external edits, including equal-length re-edits, separately from commits and refs', async () => {
++  const dir = await mkdtemp(join(tmpdir(), 'gg-revision-'))
++  const revision = () => repositoryRevision(dir, git)
++  try {
++    await git(dir, ['init', '-b', 'main'])
++    const unborn = await revision()
++    const name = 'a space\nand a newline'
++    await writeFile(join(dir, name), 'one\n')
++    const untracked = await revision()
++    assert.equal(unborn.history, untracked.history)
++    assert.notEqual(unborn.worktree, untracked.worktree)
++    await writeFile(join(dir, name), 'two\n')
++    assert.notEqual((await revision()).worktree, untracked.worktree)
++    await git(dir, ['add', '--', name])
++    const staged = await revision()
++    assert.notEqual(staged.worktree, untracked.worktree)
++    await git(dir, ['commit', '-m', 'baseline'])
++    const committed = await revision()
++    assert.notEqual(committed.history, staged.history)
++    assert.deepEqual(await revision(), committed)
++    await writeFile(join(dir, name), 'red\n')
++    const modified = await revision()
++    await writeFile(join(dir, name), 'tan\n')
++    const edited = await revision()
++    assert.notEqual(edited.worktree, modified.worktree)
++    assert.equal(edited.history, committed.history)
++    await git(dir, ['tag', 'release'])
++    const tagged = await revision()
++    assert.notEqual(tagged.history, edited.history)
++    assert.equal(tagged.worktree, edited.worktree)
++    await git(dir, ['tag', '-d', 'release'])
++    assert.deepEqual(await revision(), edited)
++    await git(dir, ['switch', '-c', 'topic'])
++    assert.notEqual((await revision()).history, edited.history)
++    await git(dir, ['switch', '--detach', 'HEAD'])
++    const detached = await revision()
++    assert.notEqual(detached.history, edited.history)
++    await git(dir, ['update-ref', 'refs/remotes/origin/other', 'HEAD'])
++    assert.notEqual((await revision()).history, detached.history)
++    await rm(join(dir, name))
++    assert.notEqual((await revision()).worktree, detached.worktree)
++  } finally {
++    await rm(dir, { recursive: true, force: true })
++  }
++})
+diff --git a/server/services/repository-revision.ts b/server/services/repository-revision.ts
+new file mode 100644
+index 0000000..916dc93
+--- /dev/null
++++ b/server/services/repository-revision.ts
+@@ -0,0 +1,55 @@
++import { createHash } from 'node:crypto'
++import { lstat } from 'node:fs/promises'
++import { join } from 'node:path'
++import type { RepositoryRevision } from '../../shared/git.schema'
++
++type GitReader = (directory: string, args: string[]) => Promise<{ stdout: string; stderr: string; exitCode: number }>
++
++const digest = (value: string) => createHash('sha256').update(value).digest('hex')
++
++// Porcelain v2 is NUL-delimited. With rename detection off, every dirty record
++// names one path. Only split the fixed prefix: spaces and newlines are legal in paths.
++function dirtyPath(record: string): string | null {
++  if (record.startsWith('? ')) return record.slice(2)
++  const fields = record.startsWith('1 ') ? 8 : record.startsWith('u ') ? 10 : 0
++  if (!fields) return null
++  let start = 0
++  for (let i = 0; i < fields; i++) start = record.indexOf(' ', start) + 1
++  return record.slice(start)
++}
++
++async function localStamps(directory: string, paths: string[]) {
++  return Promise.all(paths.map(async path => {
++    try {
++      const s = await lstat(join(directory, path), { bigint: true })
++      return [String(s.ino), String(s.size), String(s.mtimeNs), String(s.ctimeNs)]
++    } catch (error) {
++      if ((error as NodeJS.ErrnoException).code === 'ENOENT' || (error as NodeJS.ErrnoException).code === 'ENOTDIR') return null
++      throw error
++    }
++  }))
++}
++
++export async function repositoryRevision(directory: string, git: GitReader, readStamps = localStamps): Promise<RepositoryRevision> {
++  const [refs, status] = await Promise.all([
++    git(directory, ['for-each-ref', '--format=%(refname) %(objectname) %(symref)']),
++    git(directory, ['--no-optional-locks', 'status', '--porcelain=v2', '-z', '--branch',
++      '--no-ahead-behind', '--no-renames', '--untracked-files=all']),
++  ])
++  for (const result of [refs, status]) {
++    if (result.exitCode !== 0) throw new Error(result.stderr.trim() || 'git status unavailable')
++  }
++  const records = status.stdout.split('\0')
++  const head = records.filter(record => record.startsWith('# branch.oid ') || record.startsWith('# branch.head '))
++  const history = digest(JSON.stringify([refs.stdout, head]))
++  const worktree = createHash('sha256').update(status.stdout)
++  const paths = records.map(dirtyPath).filter((path): path is string => path !== null)
++  // Re-editing a dirty file can leave its status, length and line counts identical.
++  // Read metadata only, including for large untracked media. Bound simultaneous IO.
++  const batchSize = readStamps === localStamps ? 32 : 1024
++  for (let start = 0; start < paths.length; start += batchSize) {
++    const stamps = await readStamps(directory, paths.slice(start, start + batchSize))
++    worktree.update(JSON.stringify(stamps))
++  }
++  return { history, worktree: worktree.digest('hex') }
++}
+diff --git a/shared/git.schema.ts b/shared/git.schema.ts
+index 9721fb9..db77ae4 100644
+--- a/shared/git.schema.ts
++++ b/shared/git.schema.ts
+@@ -27,7 +27,7 @@ export const GitCommitSchema = z.object({
+         '`origin/main`, `tag: v1.0`. Empty for undecorated commits.',
+     ),
+   author: z.string().default('').describe('Author name (git `%an`).'),
+-  date: z.string().default('').describe('Author date, `YYYY-MM-DD` (git `%ad` with `--date=short`).'),
++  date: z.string().default('').describe('Author date in ISO 8601 with UTC offset. Older servers may return a date only.'),
+   subject: z.string().default('').describe('Commit subject line (git `%s`).'),
+ })
+ export type GitCommit = z.infer<typeof GitCommitSchema>
+@@ -89,7 +89,7 @@ export const CommitLogSchema = z.object({
+     .default([])
+     .describe(
+       'Commits across all refs in topological order (children before all of their parents), ' +
+-        'as produced by `git log --all --topo-order`. Topological order is what the graph ' +
++        'as produced by `git log --all --date-order`. Topological order is what the graph ' +
+         'layout algorithm requires.',
+     ),
+   remotes: RemoteNamesSchema,
+@@ -101,6 +101,10 @@ export const CommitLogSchema = z.object({
+ export type CommitLog = z.infer<typeof CommitLogSchema>
+ 
+ export const CommitLogQuerySchema = z.object({
++  // Git refnames cannot contain a newline. Keeping qualified names intact
++  // distinguishes a local branch named origin/dev from the remote branch.
++  branches: z.string().max(24000).optional(),
++  remotes: z.enum(['show', 'hide']).default('show'),
+   repo: z
+     .string()
+     .default('')
+@@ -268,6 +272,7 @@ export const BranchSummarySchema = z.object({
+ export type BranchSummary = z.infer<typeof BranchSummarySchema>
+ 
+ export const BranchListSchema = z.object({
++  remoteBranches: z.array(z.string()).default([]).describe('Remote-tracking branch names, excluding symbolic aliases.'),
+   repository: z.string().describe('Display name of the repository the branches were read from.'),
+   defaultBranch: z
+     .string()
+@@ -309,6 +314,7 @@ export const CompareSummarySchema = z.object({
+ export type CompareSummary = z.infer<typeof CompareSummarySchema>
+ 
+ export const CompareQuerySchema = z.object({
++  mode: z.enum(['branches', 'commits']).default('branches'),
+   repo: z.string().default('').describe('Repository identifier: a `relativePath` from the repository listing.'),
+   head: z
+     .string()
+@@ -362,6 +368,10 @@ export const WorkingTreeSchema = z.object({
+ })
+ export type WorkingTree = z.infer<typeof WorkingTreeSchema>
+ 
++export const RepositoryRevisionSchema = z.object({ history: z.string(), worktree: z.string() })
++export const FetchResultSchema = z.object({ ok: z.literal(true) })
++export type RepositoryRevision = z.infer<typeof RepositoryRevisionSchema>
++
+ export const WorkingTreeQuerySchema = z.object({
+   repo: z.string().default('').describe('Repository identifier: a `relativePath` from the repository listing.'),
+ })
+diff --git a/shared/gitLog.ts b/shared/gitLog.ts
+index 9b5d526..d00cf67 100644
+--- a/shared/gitLog.ts
++++ b/shared/gitLog.ts
+@@ -12,10 +12,9 @@ export const COMMIT_LOG_PRETTY_FORMAT = ['%h', '%H', '%p', '%d', '%an', '%ad', '
+ 
+ export const COMMIT_LOG_ARGUMENTS = [
+   'log',
+-  '--all',
+-  '--topo-order',
++  '--date-order',
+   `--pretty=format:${COMMIT_LOG_PRETTY_FORMAT}`,
+-  '--date=short',
++  '--date=iso-strict',
+   // `%d` honours `log.decorate`, and a user with `log.decorate=full` in their
+   // config gets `refs/heads/main, refs/remotes/origin/main` — which the ref
+   // grouper (`shared/refGroup.ts`) reads as two unrelated local branches. The
+diff --git a/shared/graphLayout.test.ts b/shared/graphLayout.test.ts
+index 241665c..01caeca 100644
+--- a/shared/graphLayout.test.ts
++++ b/shared/graphLayout.test.ts
+@@ -5,6 +5,9 @@ import { computeGraphLayout, type GraphCommitInput } from './graphLayout'
+ // exactly what `git log --topo-order` emits.
+ const commit = (hash: string, ...parents: string[]): GraphCommitInput => ({ hash, parents })
+ 
++const endpoints = (links: ReturnType<typeof computeGraphLayout>['links']) =>
++  links.map(({ childRow, childLane, parentRow, parentLane }) => ({ childRow, childLane, parentRow, parentLane }))
++
+ const lanesOf = (commits: GraphCommitInput[]) =>
+   computeGraphLayout(commits).placements.map((placement) => placement.lane)
+ 
+@@ -14,7 +17,7 @@ describe('computeGraphLayout — topology cases', () => {
+     const layout = computeGraphLayout(commits)
+     expect(layout.placements.map((placement) => placement.lane)).toEqual([0, 0, 0])
+     expect(layout.laneCount).toBe(1)
+-    expect(layout.links).toEqual([
++    expect(endpoints(layout.links)).toEqual([
+       { childRow: 0, childLane: 0, parentRow: 1, parentLane: 0 },
+       { childRow: 1, childLane: 0, parentRow: 2, parentLane: 0 },
+     ])
+@@ -22,7 +25,7 @@ describe('computeGraphLayout — topology cases', () => {
+ 
+   test('root commit produces no links', () => {
+     const layout = computeGraphLayout([commit('root')])
+-    expect(layout.placements).toEqual([{ lane: 0 }])
++    expect(layout.placements).toEqual([{ lane: 0, color: 0 }])
+     expect(layout.links).toEqual([])
+     expect(layout.laneCount).toBe(1)
+   })
+@@ -34,7 +37,7 @@ describe('computeGraphLayout — topology cases', () => {
+     expect(layout.placements.map((placement) => placement.lane)).toEqual([0, 1, 0, 0])
+     expect(layout.laneCount).toBe(2)
+     // f1's edge leaves lane 1 and lands on m1 in lane 0 — the visual join.
+-    expect(layout.links).toContainEqual({ childRow: 1, childLane: 1, parentRow: 2, parentLane: 0 })
++    expect(endpoints(layout.links)).toContainEqual({ childRow: 1, childLane: 1, parentRow: 2, parentLane: 0 })
+   })
+ 
+   test('two-parent merge: second parent opens a new lane, branch rejoins at the fork point', () => {
+@@ -49,7 +52,7 @@ describe('computeGraphLayout — topology cases', () => {
+     const layout = computeGraphLayout(commits)
+     expect(layout.placements.map((placement) => placement.lane)).toEqual([0, 0, 1, 0, 0])
+     expect(layout.laneCount).toBe(2)
+-    expect(layout.links).toEqual([
++    expect(endpoints(layout.links)).toEqual([
+       { childRow: 0, childLane: 0, parentRow: 1, parentLane: 0 }, // merge → first parent, same lane
+       { childRow: 0, childLane: 0, parentRow: 2, parentLane: 1 }, // merge → second parent, new lane
+       { childRow: 1, childLane: 0, parentRow: 3, parentLane: 0 },
+@@ -87,12 +90,12 @@ describe('computeGraphLayout — topology cases', () => {
+     expect(layout.placements.map((placement) => placement.lane)).toEqual([0, 0, 1, 2, 0])
+     expect(layout.laneCount).toBe(3)
+     // The merge fans out to all three parents…
+-    expect(layout.links).toContainEqual({ childRow: 0, childLane: 0, parentRow: 1, parentLane: 0 })
+-    expect(layout.links).toContainEqual({ childRow: 0, childLane: 0, parentRow: 2, parentLane: 1 })
+-    expect(layout.links).toContainEqual({ childRow: 0, childLane: 0, parentRow: 3, parentLane: 2 })
++    expect(endpoints(layout.links)).toContainEqual({ childRow: 0, childLane: 0, parentRow: 1, parentLane: 0 })
++    expect(endpoints(layout.links)).toContainEqual({ childRow: 0, childLane: 0, parentRow: 2, parentLane: 1 })
++    expect(endpoints(layout.links)).toContainEqual({ childRow: 0, childLane: 0, parentRow: 3, parentLane: 2 })
+     // …and every parent chain converges on the shared root in lane 0.
+-    expect(layout.links).toContainEqual({ childRow: 2, childLane: 1, parentRow: 4, parentLane: 0 })
+-    expect(layout.links).toContainEqual({ childRow: 3, childLane: 2, parentRow: 4, parentLane: 0 })
++    expect(endpoints(layout.links)).toContainEqual({ childRow: 2, childLane: 1, parentRow: 4, parentLane: 0 })
++    expect(endpoints(layout.links)).toContainEqual({ childRow: 3, childLane: 2, parentRow: 4, parentLane: 0 })
+   })
+ 
+   test('disconnected histories (multiple roots) keep separate lanes', () => {
+@@ -116,12 +119,11 @@ describe('computeGraphLayout — topology cases', () => {
+   })
+ })
+ 
+-describe('computeGraphLayout — prototype regression fixture', () => {
++describe('computeGraphLayout — interleaved merge history', () => {
+   // The branch-heavy demo history from the prototype
+   // (mission-control-center/git-graph/index.html @ 9f74265): two feature
+-  // branches and a hotfix, each merged back into main. The expected lanes were
+-  // captured by running the prototype's computeLayout() on this exact input —
+-  // this pins the port to the verified-in-browser behaviour.
++  // branches and a hotfix, each merged back into main. Shared ancestors lie on
++  // the leftmost continuing first-parent rail.
+   const demoHistory: GraphCommitInput[] = [
+     commit('m10', 'm9', 'f3'),
+     commit('f3', 'f2'),
+@@ -142,12 +144,25 @@ describe('computeGraphLayout — prototype regression fixture', () => {
+     commit('m0'),
+   ]
+ 
+-  test('lane assignment matches the prototype exactly', () => {
++  test('the continuing first-parent line stays in the leftmost lane at a shared ancestor', () => {
+     const layout = computeGraphLayout(demoHistory)
+     expect(layout.placements.map((placement) => placement.lane)).toEqual([
+-      0, 1, 0, 1, 0, 2, 0, 1, 2, 0, 2, 2, 0, 2, 0, 0, 0,
++      0, 1, 0, 1, 0, 2, 0, 1, 2, 0, 0, 0, 1, 0, 0, 0, 0,
+     ])
+     expect(layout.laneCount).toBe(3)
+     expect(layout.links).toHaveLength(19)
+   })
+ })
++
++test('a long fork rejoins at its real parent and keeps its color until then', () => {
++  const graph = computeGraphLayout([
++    commit('main', 'base'), commit('feature', 'base'), commit('parallel', 'older'),
++    commit('base'), commit('older'), commit('new-root'),
++  ])
++  const branch = graph.links.find(link => link.childRow === 1)!
++  expect(branch.rail).toBe(graph.placements[1]!.lane)
++  expect(branch.parentLane).toBe(graph.placements[3]!.lane)
++  expect(graph.placements[2]!.lane).not.toBe(branch.rail)
++  expect(branch.color).toBe(graph.placements[1]!.color)
++  expect(graph.placements[5]!.color).not.toBe(graph.placements[0]!.color)
++})
+diff --git a/shared/graphLayout.ts b/shared/graphLayout.ts
+index d26e83d..1e510d8 100644
+--- a/shared/graphLayout.ts
++++ b/shared/graphLayout.ts
+@@ -1,105 +1,63 @@
+-// LAYOUT — lane (column) assignment for a commit DAG.
+-//
+-// Verbatim port of the algorithm proven in the mission-control-center
+-// prototype (git-graph/index.html, commit 9f74265): pvigier's active-lane
+-// sweep, the approach used by mhutchie/vscode-git-graph, GitLens and
+-// GitKraken. Reference:
+-// https://pvigier.github.io/2019/05/06/commit-graph-drawing-algorithms.html
+-//
+-// Input MUST be in topological order (every commit appears above all of its
+-// parents), which `git log --topo-order` guarantees.
+-//
+-// We sweep top-to-bottom maintaining `activeLanes`: for each column, the hash
+-// of the commit that column is currently waiting to reach (or null when free).
+-//
+-//   - A commit takes the leftmost lane already waiting for it; any other lanes
+-//     waiting for the same hash collapse into it (that's a merge target).
+-//   - A commit nobody is waiting for (a branch tip) claims a free lane.
+-//   - Its first parent continues in the commit's own lane; extra parents open
+-//     new lanes (reusing freed ones). A parent already awaited by some lane
+-//     just reuses that lane — which is how two branches visually merge into
+-//     one.
++// Input is in topological order: children precede their parents.
++export type GraphCommitInput = { hash: string; parents: string[] }
++export type CommitPlacement = { lane: number; color: number }
+ 
+-/** The minimal commit shape the layout needs — hash identity plus parent links. */
+-export type GraphCommitInput = {
+-  hash: string
+-  parents: string[]
+-}
+-
+-export type CommitPlacement = {
+-  /** Column (0-based, left to right) the commit's node sits in. */
+-  lane: number
+-}
+-
+-/** One child→parent edge, with enough geometry to draw it. */
+ export type GraphLink = {
+   childRow: number
+   childLane: number
+   parentRow: number
+   parentLane: number
++  /** Column occupied between the short bends at the two ends. */
++  rail: number
++  color: number
+ }
+ 
+ export type GraphLayout = {
+-  /** Per-commit placement, indexed like the input array (row order). */
+   placements: CommitPlacement[]
+   links: GraphLink[]
+-  /** Total number of columns the graph occupies. */
+   laneCount: number
+ }
+ 
+-export function computeGraphLayout(commits: readonly GraphCommitInput[]): GraphLayout {
+-  const rowByHash = new Map<string, number>()
+-  commits.forEach((commit, row) => rowByHash.set(commit.hash, row))
+-
+-  const activeLanes: Array<string | null> = [] // activeLanes[lane] = awaited hash, or null when free
+-  const placements = new Array<CommitPlacement>(commits.length)
++export function computeGraphLayout(commits: readonly GraphCommitInput[], workingTreeParent?: string): GraphLayout {
++  const rowByHash = new Map(commits.map((commit, row) => [commit.hash, row]))
++  // A dirty working tree is the first child of HEAD in display order. Seed
++  // its first-parent rail just as if we had visited a normal commit there.
++  const pending: Array<{ hash: string; color: number } | null> =
++    workingTreeParent && rowByHash.has(workingTreeParent) ? [{ hash: workingTreeParent, color: 0 }] : []
++  const placements: CommitPlacement[] = []
+   const links: GraphLink[] = []
+-  let laneCount = 0
+-
+-  const claimFreeLane = (): number => {
+-    for (let laneIndex = 0; laneIndex < activeLanes.length; laneIndex++) {
+-      if (activeLanes[laneIndex] === null) return laneIndex
+-    }
+-    activeLanes.push(null)
+-    return activeLanes.length - 1
++  let nextColor = pending.length
++  const freeLane = () => {
++    const slot = pending.indexOf(null)
++    return slot < 0 ? pending.length : slot
+   }
+ 
+   commits.forEach((commit, row) => {
+-    // Which lane(s) were waiting for this commit?
+-    let commitLane = -1
+-    for (let laneIndex = 0; laneIndex < activeLanes.length; laneIndex++) {
+-      if (activeLanes[laneIndex] === commit.hash) {
+-        if (commitLane === -1) {
+-          commitLane = laneIndex
+-        } else {
+-          activeLanes[laneIndex] = null // extra waiter collapses into commitLane
+-        }
+-      }
++    const waiting = pending.findIndex(entry => entry?.hash === commit.hash)
++    const lane = waiting < 0 ? freeLane() : waiting
++    const color = pending[lane]?.color ?? nextColor++
++    placements.push({ lane, color })
++
++    // Several first-parent lines can converge here. Keep each one in its
++    // own column until this row, then let the leftmost one continue.
++    pending[lane] = null
++    for (let i = lane + 1; i < pending.length; i++) {
++      if (pending[i]?.hash === commit.hash) pending[i] = null
+     }
+-    if (commitLane === -1) commitLane = claimFreeLane() // branch tip
+-    activeLanes[commitLane] = null // the commit has "arrived"; free its slot
+-
+-    placements[row] = { lane: commitLane }
+-    laneCount = Math.max(laneCount, commitLane + 1)
+-
+-    // Parents outside the visible window (truncated or shallow history) are
+-    // ignored — no lane is reserved and no edge is drawn for them.
+-    const visibleParents = commit.parents.filter((parentHash) => rowByHash.has(parentHash))
+-    visibleParents.forEach((parentHash, parentOrdinal) => {
+-      let parentLane = activeLanes.indexOf(parentHash)
+-      if (parentLane === -1) {
+-        parentLane = parentOrdinal === 0 ? commitLane : claimFreeLane()
+-        activeLanes[parentLane] = parentHash
++    commit.parents.forEach((hash, ordinal) => {
++      const parentRow = rowByHash.get(hash)
++      if (parentRow === undefined) return
++      let rail = lane
++      let lineColor = color
++      if (ordinal > 0) {
++        const existing = pending.findIndex(entry => entry?.hash === hash)
++        rail = existing < 0 ? freeLane() : existing
++        lineColor = pending[rail]?.color ?? nextColor++
+       }
+-      laneCount = Math.max(laneCount, parentLane + 1)
+-      links.push({
+-        childRow: row,
+-        childLane: commitLane,
+-        parentRow: rowByHash.get(parentHash)!,
+-        parentLane,
+-      })
++      pending[rail] = { hash, color: lineColor }
++      links.push({ childRow: row, childLane: lane, parentRow, parentLane: rail, rail, color: lineColor })
+     })
+   })
+-
+-  return { placements, links, laneCount }
++  for (const link of links) link.parentLane = placements[link.parentRow]!.lane
++  return { placements, links, laneCount: pending.length }
+ }
+diff --git a/src/App.tsx b/src/App.tsx
+index d7e7bec..5bd8aac 100644
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -1,12 +1,10 @@
+-import { useCallback, useEffect, useMemo, useState } from 'react'
++import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+ import {
+   IconAlertCircle,
+   IconArrowLeft,
+   IconArrowRight,
+   IconArrowsDownUp,
+   IconCircleCheck,
+-  IconGitMerge,
+-  IconSearch,
+   IconX,
+ } from '@tabler/icons-react'
+ import { describeCheckout, describeMergeFailure, findHeadState, type GitActionFailure } from '../shared/gitActions'
+@@ -31,6 +29,7 @@ import {
+   fetchCommitLog,
+   fetchFileDiff,
+   fetchMergePreview,
++  fetchRemote,
+   fetchRepositories,
+   fetchWorkingTree,
+   merge,
+@@ -39,7 +38,7 @@ import { commitDiffHref, compareHref, fileDiffHref, workingHref } from './lib/di
+ import { useTheme } from './lib/theme'
+ import { useDetailLayout } from './lib/detailLayout'
+ import { useGraphView } from './lib/graphView'
+-import { announceRepositoryChange, useRepositoryChanges } from './lib/repositoryChanges'
++import { announceRepositoryChange, useRepositoryRevision } from './lib/repositoryChanges'
+ import {
+   BranchGraph,
+   CommitGraph,
+@@ -59,10 +58,25 @@ import {
+ // write never reach here — they stay in the confirmation dialog with git's
+ // stderr until the user acts on them.
+ const NOTICE_MILLISECONDS = 6000
++const LOG_PAGE = 300
++const MORE_COMMITS = 100
++const MAX_LOG = 5000
++import { CommitColumns } from './components/CommitColumns'
++import { CommitComparison } from './components/CommitComparison'
++import { HistoryToolbar } from './components/HistoryToolbar'
++import { RefJump } from './components/RefJump'
+ import { ThemeToggle } from './components/ThemeToggle'
+ import { DetailLayoutToggle } from './components/DetailLayoutToggle'
+ import { GraphViewToggle, TagsAsRowsToggle } from './components/GraphViewToggle'
+ 
++function openRepository(repo: string) {
++  const url = new URL(window.location.href)
++  url.searchParams.set('repo', repo)
++  // WKWebView can reload the original document request after history.replaceState.
++  // Commit the destination as a real navigation in this same tab.
++  window.location.replace(url.href)
++}
++
+ export function App() {
+   const { themeMode, setThemeMode, resolvedTheme } = useTheme()
+   const { detailLayout, setDetailLayout } = useDetailLayout()
+@@ -72,7 +86,8 @@ export function App() {
+   const [repositoryList, setRepositoryList] = useState<RepositoryList | null>(null)
+   // The selected repository's relativePath — '' is a valid value (the served
+   // root itself is a repository), so "nothing selected" is null.
+-  const [selectedRepository, setSelectedRepository] = useState<string | null>(null)
++  const requestedRepository = new URLSearchParams(location.search).get('repo')
++  const selectedRepository = repositoryList?.repositories.find(repo => repo.relativePath === requestedRepository)?.relativePath ?? null
+   const [commitLog, setCommitLog] = useState<CommitLog | null>(null)
+   // Branches of the selected repository — the default one is the base a "compare
+   // against main" affordance diffs against, and knowing it lets the panel hide
+@@ -83,8 +98,14 @@ export function App() {
+   // graph, so it only leaves the node absent rather than raising an error.
+   const [workingTree, setWorkingTree] = useState<WorkingTree | null>(null)
+   const [isLoadingLog, setIsLoadingLog] = useState(false)
++  const [isFetchingRemote, setIsFetchingRemote] = useState(false)
+   const [loadError, setLoadError] = useState<string | null>(null)
+   const [searchQuery, setSearchQuery] = useState('')
++  const [selectedBranches, setSelectedBranches] = useState<string[]>([])
++  const [showRemotes, setShowRemotes] = useState(true)
++  const [limit, setLimit] = useState(LOG_PAGE)
++  const [matchIndex, setMatchIndex] = useState(0)
++  const changeQuery = useCallback((value: string) => { setSearchQuery(value); setMatchIndex(0) }, [])
+   const [graphStats, setGraphStats] = useState<CommitGraphStats>({
+     laneCount: 0,
+     matchCount: null,
+@@ -99,6 +120,10 @@ export function App() {
+   // fetched for it, so the panel can show the hash while the payload is in
+   // flight and after a failure.
+   const [selectedCommitHash, setSelectedCommitHash] = useState<string | null>(null)
++  const [comparison, setComparison] = useState<{ base: string; head: string; target: string } | null>(null)
++  useEffect(() => {
++    setComparison(value => value?.target === selectedCommitHash ? value : null)
++  }, [selectedCommitHash])
+   const [commitDetail, setCommitDetail] = useState<CommitDetail | null>(null)
+   const [isLoadingDetail, setIsLoadingDetail] = useState(false)
+   const [detailError, setDetailError] = useState<string | null>(null)
+@@ -108,10 +133,9 @@ export function App() {
+   const [fileDiff, setFileDiff] = useState<FileDiff | null>(null)
+   const [isLoadingFileDiff, setIsLoadingFileDiff] = useState(false)
+   const [fileDiffError, setFileDiffError] = useState<string | null>(null)
+-  // Bumped whenever the selected repository changes on disk (a checkout here or
+-  // in another tab), so every view of it refetches: log, branches, working tree,
+-  // and the open commit's refs.
+-  const [repositoryVersion, setRepositoryVersion] = useState(0)
++  const revision = useRepositoryRevision(selectedRepository)
++  const historyRevision = revision?.history
++  const workingRevision = revision?.worktree
+   // The git-action context menu, the checkout waiting on its confirmation, and
+   // the one-line outcome shown after an action.
+   const [contextMenu, setContextMenu] = useState<CommitContextMenuRequest | null>(null)
+@@ -131,25 +155,40 @@ export function App() {
+ 
+ 
+   useEffect(() => {
++    let cancelled = false
+     fetchRepositories()
+-      .then((list) => {
++      .then(async (list) => {
++        if (cancelled) return
++        if (requestedRepository === null && list.repositories.length > 0) {
++          openRepository(list.repositories[0].relativePath)
++          return
++        }
++        const initial = list.repositories.find(repo => repo.relativePath === requestedRepository)
++        const navigation = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined
++        const reloaded = navigation ? navigation.type === 'reload' : performance.navigation?.type === 1
++        if (reloaded && initial) {
++          setIsFetchingRemote(true)
++          try {
++            await fetchRemote(initial.relativePath)
++          } catch (error) {
++            if (!cancelled) setNotice({ tone: 'error', text: error instanceof Error ? error.message : 'Git fetch failed' })
++          } finally {
++            if (!cancelled) setIsFetchingRemote(false)
++          }
++        }
++        if (cancelled) return
+         setRepositoryList(list)
+-        const requested = new URLSearchParams(location.search).get('repo')
+-        const deepLinked =
+-          requested !== null &&
+-          list.repositories.find((repository) => repository.relativePath === requested)
+-        const initial = deepLinked || list.repositories[0]
+-        setSelectedRepository(initial ? initial.relativePath : null)
+       })
+-      .catch((error: Error) => setLoadError(error.message))
+-  }, [])
++      .catch((error: Error) => { if (!cancelled) setLoadError(error.message) })
++    return () => { cancelled = true }
++  }, [requestedRepository])
+ 
+   useEffect(() => {
+-    if (selectedRepository === null) return
++    if (selectedRepository === null || historyRevision === undefined) return
+     let cancelled = false
+     setIsLoadingLog(true)
+     setLoadError(null)
+-    fetchCommitLog(selectedRepository)
++    fetchCommitLog(selectedRepository, limit, selectedBranches, showRemotes)
+       .then((log) => {
+         if (!cancelled) setCommitLog(log)
+       })
+@@ -159,14 +198,25 @@ export function App() {
+       .finally(() => {
+         if (!cancelled) setIsLoadingLog(false)
+       })
+-    // The branch listing drives the compare affordances; a failure there is not
+-    // fatal to the graph, so it only leaves the list unset rather than raising an
+-    // error.
++    return () => { cancelled = true }
++  }, [selectedRepository, historyRevision, limit, selectedBranches, showRemotes])
++
++  useEffect(() => {
++    if (selectedRepository === null || historyRevision === undefined) return
++    let cancelled = false
+     fetchBranches(selectedRepository)
+       .then((list) => {
+         if (!cancelled) setBranchList(list)
+       })
+       .catch(() => {})
++    return () => {
++      cancelled = true
++    }
++  }, [selectedRepository, historyRevision])
++
++  useEffect(() => {
++    if (selectedRepository === null || workingRevision === undefined) return
++    let cancelled = false
+     // The working tree drives the "Uncommitted changes" node; like the branch
+     // listing a failure there is not fatal to the graph, so it is swallowed.
+     fetchWorkingTree(selectedRepository)
+@@ -174,14 +224,8 @@ export function App() {
+         if (!cancelled) setWorkingTree(tree)
+       })
+       .catch(() => {})
+-    // Deep-linkable selection with natural back-button-free history.
+-    const parameters = new URLSearchParams(location.search)
+-    parameters.set('repo', selectedRepository)
+-    history.replaceState(null, '', `?${parameters}`)
+-    return () => {
+-      cancelled = true
+-    }
+-  }, [selectedRepository, repositoryVersion])
++    return () => { cancelled = true }
++  }, [selectedRepository, workingRevision])
+ 
+   // Switching repositories invalidates any open commit — its hash belongs to
+   // the previous history — and the branch listing and working tree, which are
+@@ -190,6 +234,7 @@ export function App() {
+   // checkout named the previous repository too.
+   useEffect(() => {
+     setSelectedCommitHash(null)
++    setCommitLog(null)
+     setBranchList(null)
+     setWorkingTree(null)
+     setContextMenu(null)
+@@ -217,12 +262,6 @@ export function App() {
+     }
+   }, [selectedRepository, pendingMerge, mergeAttempt])
+ 
+-  // A checkout in another tab changes what this one shows.
+-  useRepositoryChanges(
+-    selectedRepository,
+-    useCallback(() => setRepositoryVersion((version) => version + 1), []),
+-  )
+-
+   useEffect(() => {
+     if (notice === null || notice.tone === 'error') return
+     const timer = setTimeout(() => setNotice(null), NOTICE_MILLISECONDS)
+@@ -253,7 +292,7 @@ export function App() {
+     return () => {
+       cancelled = true
+     }
+-  }, [selectedRepository, selectedCommitHash, repositoryVersion])
++  }, [selectedRepository, selectedCommitHash, historyRevision])
+ 
+   // Selecting another commit invalidates the open file — its path belongs to
+   // the previous commit's listing.
+@@ -371,7 +410,6 @@ export function App() {
+       setNotice({ tone: 'success', text: result.message || `HEAD is now at ${result.head}` })
+       // Everything that shows this repository is stale now: this tab refetches,
+       // and the others (an open /working tab) hear about it.
+-      setRepositoryVersion((version) => version + 1)
+       announceRepositoryChange(selectedRepository)
+     } catch (error) {
+       // Kept in the dialog, verbatim — for a refusal this is git's own stderr.
+@@ -402,7 +440,6 @@ export function App() {
+       setPendingMerge(null)
+       setNotice({ tone: 'success', text: result.message || `${result.branch} is now at ${result.head}` })
+       // Nothing is pushed; everything that shows this repository refetches.
+-      setRepositoryVersion((version) => version + 1)
+       announceRepositoryChange(selectedRepository)
+     } catch (error) {
+       // Kept in the dialog: git's output verbatim under a heading that says what
+@@ -416,7 +453,6 @@ export function App() {
+       setMergeAttempt((attempt) => attempt + 1)
+       // An aborted conflict leaves the repository as it was, but an abort that
+       // failed leaves it mid-merge — either way the graph re-reads it.
+-      setRepositoryVersion((version) => version + 1)
+       announceRepositoryChange(selectedRepository)
+     } finally {
+       setIsMerging(false)
+@@ -459,6 +495,21 @@ export function App() {
+   }, [commits, selectedCommitHash, isOverlayOpen, isBranchView])
+ 
+   const activeStats = isBranchView ? branchStats : graphStats
++  const historyPane = useRef<HTMLDivElement>(null)
++  const [paneWidth, setPaneWidth] = useState(0)
++  const [preferredWidth, setPreferredWidth] = useState<number | null>(null)
++  useLayoutEffect(() => {
++    const pane = historyPane.current
++    if (!pane) return
++    const measure = () => setPaneWidth(pane.clientWidth)
++    measure()
++    if (typeof ResizeObserver === 'undefined') return
++    const observer = new ResizeObserver(measure)
++    observer.observe(pane)
++    return () => observer.disconnect()
++  }, [])
++  const maxColumnWidth = Math.max(40, Math.floor((paneWidth || 1200) * 0.6))
++  const columnWidth = Math.min(maxColumnWidth, Math.max(40, preferredWidth ?? graphContentLeft(graphStats.laneCount)))
+   const readout = [
+     hasCommits && `${commits.length}${commitLog?.truncated ? '+' : ''} commits`,
+     hasCommits && isBranchView && `${branchStats.refCount} ref${branchStats.refCount === 1 ? '' : 's'}`,
+@@ -476,7 +527,11 @@ export function App() {
+   // like the theme, settable before any commit is open), so it lives in the app's
+   // top bar beside the theme toggle rather than on the panel's own header.
+   const detailPanel =
+-    selectedCommitHash === null ? null : (
++    selectedCommitHash === null ? null : comparison && comparison.target === selectedCommitHash && selectedRepository !== null ? (
++      <CommitComparison key={comparison.base + comparison.head} repo={selectedRepository}
++        base={comparison.base} head={comparison.head} theme={resolvedTheme} sidebar={detailLayout === 'sidebar'}
++        onClose={() => setComparison(null)} />
++    ) : (
+       <CommitDetailPanel
+         variant={detailLayout}
+         detail={commitDetail}
+@@ -498,31 +553,46 @@ export function App() {
+       />
+     )
+ 
++  const filterActive = selectedBranches.length > 0 || !showRemotes
++  const showWorking = workingTree && (!filterActive || commits.some(commit =>
++    workingTree.head && (commit.hash === workingTree.head || commit.fullHash.startsWith(workingTree.head))))
++  const workingChanges = selectedRepository !== null && showWorking && (workingTree.files.length || !hasCommits || isBranchView)
++    ? { working: workingTree, href: workingHref(selectedRepository) }
++    : undefined
++
++  const changeFilter = (refs: string[], remotesVisible: boolean) => {
++    setSelectedBranches(refs)
++    setShowRemotes(remotesVisible)
++    setLimit(LOG_PAGE)
++    setSelectedCommitHash(null)
++    setMatchIndex(0)
++    setCommitLog(null)
++    setIsLoadingLog(true)
++  }
++  async function fetchNow() {
++    if (selectedRepository === null || isFetchingRemote) return
++    setIsFetchingRemote(true)
++    try {
++      await fetchRemote(selectedRepository)
++      announceRepositoryChange(selectedRepository)
++    } catch (error) {
++      setNotice({ tone: 'error', text: error instanceof Error ? error.message : 'Git fetch failed' })
++    } finally { setIsFetchingRemote(false) }
++  }
++  const matchCount = activeStats.matchCount ?? 0
++  const currentMatch = matchCount ? matchIndex % matchCount : 0
+   return (
+-    // The standalone shell is capped at 1440×900 and centred: the graph is a
+-    // dense, fixed-width-ish reading surface, so letting it stretch across an
+-    // ultrawide display only pushes the readout away from the rows. Below the
+-    // cap it fills the viewport as before.
+-    <div className="flex h-screen w-screen items-center justify-center bg-backdrop">
+-      <div className="flex h-full max-h-[900px] w-full max-w-[1440px] flex-col overflow-hidden rounded-lg border border-line bg-canvas font-sans text-[13px] text-fg shadow-2xl shadow-black/60">
+-        <header className="flex flex-wrap items-center gap-3.5 border-b border-line bg-raised px-4 py-2.5">
+-          <div className="flex items-center gap-2 font-semibold">
+-            <IconGitMerge size={20} className="text-accent" aria-hidden />
+-            <span>
+-              Git Graph <small className="font-normal text-faint">git-graph</small>
+-            </span>
+-          </div>
+-
+-          {/* The graph's own view controls, at the start of its frame (ADR-0031). */}
+-          <GraphViewToggle graphView={graphView} onSelectGraphView={setGraphView} />
+-          <TagsAsRowsToggle tagsAsRows={tagsAsRows} onToggle={setTagsAsRows} applies={isBranchView} />
+-
+-          <div className="ml-auto flex flex-wrap items-center gap-2.5">
++    <div className="gg-shell flex h-screen w-full flex-col overflow-hidden bg-canvas font-sans text-[13px] text-fg">
++        <HistoryToolbar branches={branchList} selected={selectedBranches} showRemotes={showRemotes} onFilter={changeFilter}
++          available={selectedRepository !== null} fetching={isFetchingRemote} onFetch={fetchNow}
++          query={searchQuery} onQuery={changeQuery} match={currentMatch} matchCount={matchCount}
++          onMoveMatch={dir => { if (matchCount) setMatchIndex((currentMatch + dir + matchCount) % matchCount) }}
++          repoPicker={(repositories.length > 1 || selectedRepository === null) && (
+             <label className="flex items-center gap-1.5 text-dim">
+-              repository
++              Repository
+               <select
+                 className="rounded-md border border-line bg-canvas px-2 py-1 text-fg focus:border-accent focus:outline-none disabled:cursor-not-allowed disabled:opacity-45"
+-                value={selectedRepository ?? ''}
++                value={requestedRepository ?? ''}
+                 disabled={repositories.length === 0}
+                 // ADR-0025: disabled controls explain why, never vanish.
+                 title={
+@@ -530,9 +600,12 @@ export function App() {
+                     ? 'no git repositories served — set GIT_GRAPH_ROOT or GIT_GRAPH_REPOSITORIES_FILE'
+                     : undefined
+                 }
+-                onChange={(event) => setSelectedRepository(event.target.value)}
++                onChange={(event) => openRepository(event.target.value)}
+               >
+                 {repositories.length === 0 && <option value="">no repositories found</option>}
++                {repositories.length > 0 && selectedRepository === null && (
++                  <option value={requestedRepository ?? ''} disabled>Select a repository</option>
++                )}
+                 {repositories.map((repository) => (
+                   <option key={repository.relativePath} value={repository.relativePath}>
+                     {repository.name}
+@@ -540,54 +613,40 @@ export function App() {
+                 ))}
+               </select>
+             </label>
+-
+-            <div className="relative flex items-center">
+-              <IconSearch
+-                size={15}
+-                className="pointer-events-none absolute left-2 text-faint"
+-                aria-hidden
+-              />
+-              <input
+-                type="text"
+-                className="w-60 rounded-md border border-line bg-canvas py-1 pr-2 pl-7 text-fg placeholder:text-faint focus:border-accent focus:outline-none disabled:cursor-not-allowed disabled:opacity-45"
+-                placeholder={
+-                  hasCommits ? 'fuzzy search subject / hash / author' : 'load commits to search'
+-                }
+-                disabled={!hasCommits}
+-                title={hasCommits ? undefined : 'search enables once a repository with commits is loaded'}
+-                value={searchQuery}
+-                onChange={(event) => setSearchQuery(event.target.value)}
+-                autoComplete="off"
+-                spellCheck={false}
+-              />
+-            </div>
+-
+-            <span className="text-faint tabular-nums">{readout}</span>
+-
++          )}
++          settings={<>
++            <GraphViewToggle graphView={graphView} onSelectGraphView={setGraphView} />
++            <TagsAsRowsToggle tagsAsRows={tagsAsRows} onToggle={setTagsAsRows} applies={isBranchView} />
++            <RefJump commits={commits} remotes={remotes} onSelect={hash => { changeQuery(''); setSelectedCommitHash(hash) }} />
+             <DetailLayoutToggle detailLayout={detailLayout} onSelectDetailLayout={setDetailLayout} />
+             <ThemeToggle themeMode={themeMode} onSelectThemeMode={setThemeMode} />
+-          </div>
+-        </header>
++            <span className="text-xs text-dim">{readout}</span>
++          </>}
++        />
+ 
+         <main className="flex min-h-0 flex-1">
+-          <div className="relative min-w-0 flex-1 overflow-auto">
+-          {/* The working tree sits at the top of history, above HEAD — ADR-0031:
+-              adjacent to the graph it summarises. Shown once loaded whenever a
+-              repository is selected, even before the log arrives or when the
+-              repo has no commits yet (a fresh repo's untracked files still
+-              count as uncommitted changes worth seeing). */}
+-          {loadError === null && selectedRepository !== null && workingTree !== null && (
+-            <UncommittedChangesRow
+-              working={workingTree}
+-              href={workingHref(selectedRepository)}
+-              contentLeft={graphContentLeft(activeStats.laneCount)}
+-            />
++          <div ref={historyPane} onScroll={event => {
++            const pane = event.currentTarget
++            if (!isBranchView && commitLog?.truncated && !isLoadingLog && limit < MAX_LOG &&
++                pane.scrollHeight - pane.clientHeight - pane.scrollTop < 80) setLimit(Math.min(MAX_LOG, limit + MORE_COMMITS))
++          }} className="relative min-w-0 flex-1 overflow-auto">
++          {!isBranchView && hasCommits && loadError === null && (
++            <CommitColumns width={columnWidth} maximum={maxColumnWidth} onChange={setPreferredWidth} />
++          )}
++          {loadError === null && workingChanges && (isBranchView || !hasCommits) && (
++            <UncommittedChangesRow {...workingChanges} contentLeft={isBranchView ? graphContentLeft(branchStats.laneCount) : columnWidth} />
+           )}
+           {loadError !== null && (
+             <p className="px-4 py-6 text-[#ff7b72]">
+               {loadError}
+             </p>
+           )}
++          {repositories.length > 0 && selectedRepository === null && (
++            <p role="status" className="px-4 py-6 text-faint">
++              {requestedRepository ? `Repository “${requestedRepository}” is unavailable. ` : ''}
++              Select a repository to view its graph.
++            </p>
++          )}
+           {loadError === null && repositoryList !== null && repositories.length === 0 && repositoryList.rootPath === null && (
+             <p className="px-4 py-6 text-faint">
+               None of the paths in the server's repositories file (
+@@ -603,13 +662,15 @@ export function App() {
+             </p>
+           )}
+           {loadError === null && selectedRepository !== null && !isLoadingLog && commitLog !== null && !hasCommits && (
+-            <p className="px-4 py-6 text-faint">This repository has no commits yet.</p>
++            <p className="px-4 py-6 text-faint">{filterActive ? 'No commits match the selected branches.' : 'This repository has no commits yet.'}</p>
+           )}
++          {isFetchingRemote && <p role="status" className="px-4 py-6 text-faint">Fetching remote refs…</p>}
+           {loadError === null && isLoadingLog && commitLog === null && (
+             <p className="px-4 py-6 text-faint">Loading commit history…</p>
+           )}
+           {loadError === null && hasCommits && isBranchView && (
+             <BranchGraph
++              matchIndex={currentMatch}
+               commits={commits}
+               remotes={remotes}
+               defaultBranch={defaultBranch}
+@@ -624,11 +685,20 @@ export function App() {
+           )}
+           {loadError === null && hasCommits && !isBranchView && (
+             <CommitGraph
++              matchIndex={currentMatch}
++              workingChanges={workingChanges}
++              columnWidth={columnWidth}
+               commits={commits}
+               remotes={remotes}
+               searchQuery={searchQuery.trim()}
+               onStats={handleGraphStats}
+               selectedHash={selectedCommitHash}
++              onCompareCommit={selectedCommitHash ? target => {
++                const base = commits.find(commit => commit.hash === selectedCommitHash)
++                if (!base) return
++                setComparison({ base: base.fullHash, head: target.fullHash, target: target.hash })
++                setSelectedCommitHash(target.hash)
++              } : undefined}
+               onSelectCommit={handleSelectCommit}
+               // Inline is the default: the detail expands in-flow beneath the
+               // selected row. In sidebar mode the graph stays unbroken and the
+@@ -637,6 +707,13 @@ export function App() {
+               onContextMenu={setContextMenu}
+             />
+           )}
++          {commitLog?.truncated && !loadError && (
++            <div className="history-more">
++              {limit < MAX_LOG ? <button type="button" disabled={isLoadingLog} onClick={() => setLimit(value => Math.min(MAX_LOG, value + MORE_COMMITS))}>
++                {isLoadingLog ? 'Loading…' : 'Load More Commits'}
++              </button> : <span>Showing the first {MAX_LOG.toLocaleString()} commits</span>}
++            </div>
++          )}
+           </div>
+ 
+           {detailLayout === 'sidebar' && detailPanel}
+@@ -668,9 +745,8 @@ export function App() {
+           </div>
+         )}
+ 
+-        <footer className="flex flex-wrap gap-4 border-t border-line bg-raised px-4 py-1.5 text-[11.5px] text-faint">
+-          {isBranchView ? (
+-            <>
++        {isBranchView && <footer className="flex flex-wrap gap-4 border-t border-line bg-raised px-4 py-1.5 text-[11.5px] text-faint">
++
+               <span className="inline-flex items-center gap-1.5">
+                 <span className="inline-block h-[7.5px] w-[7.5px] rounded-full bg-accent" /> ref
+               </span>
+@@ -683,22 +759,9 @@ export function App() {
+                 <IconArrowLeft size={12} aria-label="left arrow" /> close ·
+                 <IconArrowsDownUp size={12} aria-label="up and down arrows" /> move
+               </span>
+-            </>
+-          ) : (
+-            <>
+-              <span className="inline-flex items-center gap-1.5">
+-                <span className="inline-block h-[9px] w-[9px] rounded-full bg-accent" /> commit
+-              </span>
+-              <span className="inline-flex items-center gap-1.5">
+-                <span className="inline-block h-[9px] w-[9px] rounded-full border-2 border-dim" /> merge
+-                (2+ parents)
+-              </span>
+-              <span>color = lane / branch column</span>
+-            </>
+-          )}
++
+           {activeStats.matchCount === 0 && hasCommits && <span>no rows match your search</span>}
+-        </footer>
+-      </div>
++        </footer>}
+ 
+       {contextMenu !== null && (
+         <GitActionMenu
+diff --git a/src/ComparePage.tsx b/src/ComparePage.tsx
+index b1e1209..e7e4bb2 100644
+--- a/src/ComparePage.tsx
++++ b/src/ComparePage.tsx
+@@ -3,6 +3,7 @@ import { IconArrowRight, IconGitBranch, IconGitMerge } from '@tabler/icons-react
+ import type { BranchList, CommitFileChange, CompareSummary } from '../shared/git.schema'
+ import { fetchBranches, fetchCompareFileDiff, fetchCompareSummary } from './lib/api'
+ import { compareHref, parseCompareParams } from './lib/diffRoutes'
++import { useRepositoryRevision } from './lib/repositoryChanges'
+ import { useTheme } from './lib/theme'
+ import { DiffTabFrame } from './components/DiffTabFrame'
+ import { MultiFileDiffView } from './components'
+@@ -23,8 +24,11 @@ export function ComparePage() {
+     params === null ? 'This link is missing the branch it should compare.' : null,
+   )
+ 
++  const [loadedRevision, setLoadedRevision] = useState<string>()
++  const revision = useRepositoryRevision(params?.repositoryRelativePath ?? null)?.history
++
+   useEffect(() => {
+-    if (params === null) return
++    if (params === null || revision === undefined) return
+     let cancelled = false
+     // The branch list drives the base selector; a failure there is not fatal to
+     // the comparison itself, so it is swallowed rather than shown as an error.
+@@ -35,7 +39,11 @@ export function ComparePage() {
+       .catch(() => {})
+     fetchCompareSummary(params.repositoryRelativePath, params.headBranch, params.baseBranch)
+       .then((loaded) => {
+-        if (!cancelled) setSummary(loaded)
++        if (!cancelled) {
++          setSummary(loaded)
++          setLoadedRevision(revision)
++          setError(null)
++        }
+       })
+       .catch((fetchError: Error) => {
+         if (!cancelled) setError(fetchError.message)
+@@ -46,7 +54,7 @@ export function ComparePage() {
+     return () => {
+       cancelled = true
+     }
+-  }, [params])
++  }, [params, revision])
+ 
+   useEffect(() => {
+     if (params !== null) {
+@@ -140,6 +148,7 @@ export function ComparePage() {
+         <p className="text-faint">{isLoading ? 'Comparing branches…' : 'No comparison loaded.'}</p>
+       ) : (
+         <MultiFileDiffView
++          revision={loadedRevision}
+           files={summary.files}
+           filesTruncated={summary.filesTruncated}
+           loadFileDiff={loadFileDiff}
+diff --git a/src/WorkingTreePage.tsx b/src/WorkingTreePage.tsx
+index d0bfa03..00e4c2f 100644
+--- a/src/WorkingTreePage.tsx
++++ b/src/WorkingTreePage.tsx
+@@ -3,7 +3,7 @@ import { IconGitCommit, IconPencil } from '@tabler/icons-react'
+ import type { CommitFileChange, WorkingTree } from '../shared/git.schema'
+ import { fetchWorkingFileDiff, fetchWorkingTree } from './lib/api'
+ import { parseWorkingParams } from './lib/diffRoutes'
+-import { useRepositoryChanges } from './lib/repositoryChanges'
++import { useRepositoryRevision } from './lib/repositoryChanges'
+ import { useTheme } from './lib/theme'
+ import { DiffTabFrame } from './components/DiffTabFrame'
+ import { MultiFileDiffView } from './components'
+@@ -21,20 +21,19 @@ export function WorkingTreePage() {
+   const [working, setWorking] = useState<WorkingTree | null>(null)
+   const [isLoading, setIsLoading] = useState(true)
+   const [error, setError] = useState<string | null>(null)
+-  // Bumped when the graph tab announces a change to this repository (a
+-  // checkout), so this listing refetches instead of showing a working tree that
+-  // no longer exists.
+-  const [repositoryVersion, setRepositoryVersion] = useState(0)
+-  useRepositoryChanges(
+-    params.repositoryRelativePath,
+-    useCallback(() => setRepositoryVersion((version) => version + 1), []),
+-  )
++  const [loadedRevision, setLoadedRevision] = useState<string>()
++  const revision = useRepositoryRevision(params.repositoryRelativePath)?.worktree
+ 
+   useEffect(() => {
++    if (revision === undefined) return
+     let cancelled = false
+     fetchWorkingTree(params.repositoryRelativePath)
+       .then((loaded) => {
+-        if (!cancelled) setWorking(loaded)
++        if (!cancelled) {
++          setWorking(loaded)
++          setLoadedRevision(revision)
++          setError(null)
++        }
+       })
+       .catch((fetchError: Error) => {
+         if (!cancelled) setError(fetchError.message)
+@@ -45,7 +44,7 @@ export function WorkingTreePage() {
+     return () => {
+       cancelled = true
+     }
+-  }, [params, repositoryVersion])
++  }, [params, revision])
+ 
+   useEffect(() => {
+     const label = params.repositoryRelativePath || '(root)'
+@@ -93,9 +92,7 @@ export function WorkingTreePage() {
+         <p className="text-faint">{isLoading ? 'Reading the working tree…' : 'No working tree loaded.'}</p>
+       ) : (
+         <MultiFileDiffView
+-          // Remounted on a change: each section loads its diff once, so a diff
+-          // read before the checkout would otherwise outlive it.
+-          key={repositoryVersion}
++          revision={loadedRevision}
+           files={working.files}
+           filesTruncated={working.filesTruncated}
+           loadFileDiff={loadFileDiff}
+diff --git a/src/components/BranchGraph.tsx b/src/components/BranchGraph.tsx
+index 46fd296..158bff4 100644
+--- a/src/components/BranchGraph.tsx
++++ b/src/components/BranchGraph.tsx
+@@ -1,3 +1,4 @@
++import { formatCommitDate } from '../lib/commitDate'
+ import {
+   useCallback,
+   useEffect,
+@@ -55,7 +56,7 @@ const DAY_MILLISECONDS = 86_400_000
+ 
+ /** "today", "3 days ago", "5 weeks ago", … from a `YYYY-MM-DD` author date. */
+ export function relativeAge(date: string, now: number): string {
+-  const time = Date.parse(`${date}T00:00:00Z`)
++  const time = Date.parse(date)
+   if (Number.isNaN(time)) return date
+   const days = Math.floor((now - time) / DAY_MILLISECONDS)
+   if (days < 1) return 'today'
+@@ -88,6 +89,7 @@ export type BranchGraphProps = {
+   tagsAsRows: boolean
+   /** Fuzzy search query; lines holding a match open, the rest dim. */
+   searchQuery?: string
++  matchIndex?: number
+   /** Reports derived numbers for host chrome. Pass a stable callback. */
+   onStats?: (stats: BranchGraphStats) => void
+   /** Hash of the selected commit; its line opens to show it. */
+@@ -122,6 +124,7 @@ export function BranchGraph({
+   defaultBranch,
+   tagsAsRows,
+   searchQuery = '',
++  matchIndex = 0,
+   onStats,
+   selectedHash = null,
+   onSelectCommit,
+@@ -158,7 +161,8 @@ export function BranchGraph({
+       if (
+         fuzzyHighlight(commit.subject, searchQuery).matched ||
+         fuzzyHighlight(commit.hash, searchQuery).matched ||
+-        fuzzyHighlight(commit.author, searchQuery).matched
++        fuzzyHighlight(commit.author, searchQuery).matched ||
++        commit.refs.some(ref => fuzzyHighlight(ref, searchQuery).matched)
+       ) {
+         matched.add(commit.hash)
+       }
+@@ -252,7 +256,10 @@ export function BranchGraph({
+     return { list, shownCommits }
+   }, [model, isOpen, fullyShownRows, linesWithMatches, selectedHash, matchedHashes])
+ 
+-  const matchCount = searchQuery ? matchedHashes.size : null
++  const matchKeys = useMemo(() => searchQuery ? items.list.flatMap(item =>
++    (item.kind === 'commit' || item.kind === 'side') && matchedHashes.has(item.hash) ? [item.key] : []
++  ) : [], [searchQuery, items, matchedHashes])
++  const matchCount = searchQuery ? matchKeys.length : null
+   useEffect(() => {
+     onStats?.({ laneCount: model.laneCount, refCount: model.rows.length, matchCount })
+   }, [model.laneCount, model.rows.length, matchCount, onStats])
+@@ -289,13 +296,11 @@ export function BranchGraph({
+     if (selectedIndex < 0 || selectedHash === null) return
+     rowElement(items.list[selectedIndex]!.key)?.scrollIntoView?.({ block: 'nearest' })
+   }, [selectedIndex, selectedHash, items])
+-  const firstMatchKey = searchQuery
+-    ? items.list.find((item) => (item.kind === 'commit' || item.kind === 'side') && matchedHashes.has(item.hash))?.key
+-    : undefined
++  const currentMatchKey = matchKeys[matchIndex]
+   useEffect(() => {
+-    if (firstMatchKey === undefined) return
+-    rowElement(firstMatchKey)?.scrollIntoView?.({ block: 'center' })
+-  }, [searchQuery, firstMatchKey])
++    if (currentMatchKey === undefined) return
++    rowElement(currentMatchKey)?.scrollIntoView?.({ block: 'center' })
++  }, [searchQuery, currentMatchKey])
+ 
+   // Geometry. Every row is ROW_HEIGHT tall; rows below the inline detail move
+   // down by its measured height.
+@@ -467,7 +472,7 @@ export function BranchGraph({
+                   aria-hidden
+                   className={`shrink-0 text-dim transition-transform ${open ? 'rotate-90' : ''}`}
+                 />
+-                <CommitRefRow groups={refGroupsOf(item.hash)} laneColor={laneColor(lane)} />
++                <CommitRefRow searchQuery={searchQuery} groups={refGroupsOf(item.hash)} laneColor={laneColor(lane)} />
+                 <span className="shrink-0 font-mono text-[11.5px] text-dim" data-testid="line-count">
+                   {hits > 0 ? `${hits} of ${commitsText}` : commitsText}
+                 </span>
+@@ -525,7 +530,7 @@ export function BranchGraph({
+                 style={{ ...rowStyle, ...(isSelected ? SELECTED_TINT : tint(lane, 7)) }}
+                 onClick={() => onSelectCommit?.(commit)}
+               >
+-                <CommitRefRow groups={groups} laneColor={laneColor(lane)} />
++                <CommitRefRow searchQuery={searchQuery} groups={groups} laneColor={laneColor(lane)} />
+                 <span className="min-w-0 flex-1 truncate">
+                   <FuzzySegments highlight={subject} />
+                 </span>
+@@ -552,7 +557,7 @@ export function BranchGraph({
+                   <span className="mx-1.5 opacity-40">·</span>
+                   <FuzzySegments highlight={author} />
+                   <span className="mx-1.5 opacity-40">·</span>
+-                  {commit.date}
++                  {formatCommitDate(commit.date)}
+                 </span>
+               </button>
+             )
+diff --git a/src/components/CommitDetailPanel.tsx b/src/components/CommitDetailPanel.tsx
+index a9b94ab..bdadc21 100644
+--- a/src/components/CommitDetailPanel.tsx
++++ b/src/components/CommitDetailPanel.tsx
+@@ -1,5 +1,6 @@
+-import type { MouseEvent, ReactNode } from 'react'
+-import { IconBinary, IconChevronDown, IconChevronRight, IconExternalLink, IconGitCompare, IconX } from '@tabler/icons-react'
++import { useState, type MouseEvent, type ReactNode } from 'react'
++import { ChangedFileTree } from './ChangedFileTree'
++import { IconList, IconFolders, IconBinary, IconChevronDown, IconChevronRight, IconExternalLink, IconGitCompare, IconX } from '@tabler/icons-react'
+ import type { CommitDetail, CommitFileChange, FileDiff as FileDiffPayload } from '../../shared/git.schema'
+ import { CopyButton } from './CopyButton'
+ import { FileDiff } from './FileDiff'
+@@ -81,6 +82,7 @@ function CommitMessage({ subject, body }: { subject: string; body: string }) {
+ }
+ 
+ type FileChangeRowProps = {
++  label: string
+   file: CommitFileChange
+   isExpanded: boolean
+   onToggle: () => void
+@@ -116,6 +118,7 @@ type FileChangeRowProps = {
+  */
+ function FileChangeRow({
+   file,
++  label,
+   isExpanded,
+   onToggle,
+   diffHref,
+@@ -155,6 +158,7 @@ function FileChangeRow({
+         <button
+           type="button"
+           className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded text-left disabled:cursor-not-allowed disabled:opacity-60"
++          aria-label={description}
+           onClick={handleToggleClick}
+           disabled={file.binary}
+           aria-expanded={isExpanded}
+@@ -172,7 +176,7 @@ function FileChangeRow({
+             {file.previousPath !== null && (
+               <span className="text-faint line-through">{file.previousPath} </span>
+             )}
+-            {file.path}
++            {label}
+           </span>
+         </button>
+         {/* ADR-0025: a real, keyboard-reachable control for opening the diff —
+@@ -359,6 +363,7 @@ export function CommitDetailPanel({
+   variant = 'sidebar',
+   headerActions,
+ }: CommitDetailPanelProps) {
++  const [fileTree, setFileTree] = useState(true)
+   const isInline = variant === 'inline'
+   const commitDiffHref = buildCommitDiffHref()
+   const authored = formatCommitDate(detail?.authorDate ?? '')
+@@ -398,7 +403,7 @@ export function CommitDetailPanel({
+ 
+   const Container = isInline ? 'section' : 'aside'
+   return (
+-    <Container
++    <Container data-layout={variant}
+       // Sidebar: metadata reads fine at 26rem, wrapped code does not, so the rail
+       // widens for the file that is open and gives the width back when it closes —
+       // capped, because a narrow window would otherwise leave the graph too thin
+@@ -446,10 +451,8 @@ export function CommitDetailPanel({
+ 
+         {detail !== null && (
+           <>
+-            {/* Issue #10: metadata first, then the message, then the files. The
+-                identifying facts are the short, scannable part and belong at the
+-                top of the block; the free-text message reads below them and runs
+-                to whatever length it has, with the changed files after it. */}
++            <div className="detail-columns">
++            <div className="detail-description">
+             <dl className="grid grid-cols-[5.5rem_minmax(0,1fr)] items-baseline gap-x-2 text-[12px]">
+               <MetadataRow label="commit">
+                 <span className="inline-flex min-w-0 items-center gap-1">
+@@ -574,6 +577,8 @@ export function CommitDetailPanel({
+ 
+             <CommitMessage subject={detail.subject} body={detail.body} />
+ 
++            </div>
++            <div className="detail-files">
+             <h3 className="mt-3.5 flex items-baseline gap-2 border-t border-line pt-2.5 text-[12px] text-faint">
+               <span>
+                 {detail.files.length} file{detail.files.length === 1 ? '' : 's'} changed
+@@ -605,6 +610,10 @@ export function CommitDetailPanel({
+                     <IconExternalLink size={13} aria-hidden />
+                   </a>
+                 ) : null)}
++              <button type="button" className="file-view-switch" aria-label={fileTree ? 'Show file list' : 'Show file tree'}
++                title={fileTree ? 'Show file list' : 'Show file tree'} onClick={() => setFileTree(value => !value)}>
++                {fileTree ? <IconList size={15} /> : <IconFolders size={15} />}
++              </button>
+               <span className="ml-auto font-mono text-[11px] tabular-nums">
+                 {totalAdditions > 0 && <span className="text-[#7ee787]">+{totalAdditions}</span>}
+                 {totalAdditions > 0 && totalDeletions > 0 && ' '}
+@@ -619,13 +628,13 @@ export function CommitDetailPanel({
+                   : 'This commit changed no files.'}
+               </p>
+             ) : (
+-              <ul className="mt-1 -ml-1">
+-                {detail.files.map((file) => {
++              <ChangedFileTree key={detail.fullHash} files={detail.files} tree={fileTree} renderFile={(file, label) => {
+                   const isExpanded = expandedFilePath === file.path
+                   return (
+                     <FileChangeRow
+                       key={`${file.previousPath ?? ''}${file.path}`}
+                       file={file}
++                      label={label}
+                       isExpanded={isExpanded}
+                       onToggle={() => onToggleFile(file.path)}
+                       // Binary files have no line-by-line diff to open.
+@@ -642,9 +651,10 @@ export function CommitDetailPanel({
+                       onOpenFile={onOpenFile}
+                     />
+                   )
+-                })}
+-              </ul>
++                }} />
+             )}
++            </div>
++            </div>
+           </>
+         )}
+       </div>
+diff --git a/src/components/CommitGraph.test.tsx b/src/components/CommitGraph.test.tsx
+index 13a90b0..a2e7952 100644
+--- a/src/components/CommitGraph.test.tsx
++++ b/src/components/CommitGraph.test.tsx
+@@ -184,8 +184,8 @@ describe('CommitGraph ref pills', () => {
+     )
+     expect(pillsOf(container).map((pill) => pill.text)).toEqual([
+       'main',
+-      'v1,origin/release',
+       'release',
++      'v1,origin/release',
+     ])
+     expect(remoteSegmentsOf(container)).toEqual([])
+   })
+@@ -308,3 +308,72 @@ describe('CommitGraph context menu', () => {
+     expect(rowOf('parent').hasAttribute('aria-keyshortcuts')).toBe(false)
+   })
+ })
++
++test('finds a tag by name and marks its pill on the matching row', () => {
++  const { container } = render(<CommitGraph commits={[
++    commit({ refs: ['tag: release-zeta'], subject: 'first' }),
++    commit({ hash: 'bbb2222', subject: 'second' }),
++  ]} remotes={[]} searchQuery="zeta" />)
++  expect(container.querySelector('.ref-tag[data-ref-match]')?.textContent).toBe('release-zeta')
++  const rows = container.querySelectorAll('.commit-history-row')
++  expect(rows[0]?.className).not.toBe(rows[1]?.className)
++})
++
++describe('compact graph columns', () => {
++  test('resizing the graph moves lanes with their edges and preserves the subject column', () => {
++    const graph = [
++      commit({ hash: 'merge', parents: ['main', 'topic'] }),
++      commit({ hash: 'topic', parents: ['main'], refs: ['tag: v1', 'origin/topic'] }),
++      commit({ hash: 'main' }),
++    ]
++    const { container, rerender } = render(<CommitGraph commits={graph} remotes={['origin']} columnWidth={80} />)
++    const topicX = () => Number(container.querySelectorAll('svg[aria-hidden="true"] > circle')[1]?.getAttribute('cx'))
++    const before = topicX()
++    rerender(<CommitGraph commits={graph} remotes={['origin']} columnWidth={160} />)
++    expect(topicX()).toBe(before + 80)
++    expect([...container.querySelectorAll('svg > path')].some(path => path.getAttribute('d')?.includes(String(topicX())))).toBe(true)
++    expect((container.querySelector('.commit-history-row') as HTMLElement).style.paddingLeft).toBe('160px')
++    expect(container.querySelector('[data-merge]')).not.toBeNull()
++    expect(pillsOf(container).map(pill => pill.text)).toEqual(['origin/topic', 'v1'])
++  })
++})
++
++describe('working tree parent', () => {
++  const graph = [
++    commit({ hash: 'aaa1111', subject: 'newer topic', parents: ['ccc3333'] }),
++    commit({ hash: 'bbb2222', subject: 'checked out', refs: ['HEAD -> dev'], parents: ['ccc3333'] }),
++    commit({ hash: 'ccc3333', subject: 'common ancestor' }),
++  ]
++  const working = {
++    repository: 'demo', branch: 'dev', head: 'bbb2222', filesTruncated: false,
++    files: [{ path: 'notes.md', previousPath: null, binary: false, status: 'modified' as const, additions: 1, deletions: 0 }],
++  }
++  test('the working node has a dedicated lane down to the actual HEAD past a newer tip', () => {
++    const { container } = render(<CommitGraph commits={graph} remotes={[]} workingChanges={{ working, href: '/working' }} />)
++    const group = container.querySelector('[data-worktree-base="bbb2222"]')!
++    const node = group.querySelector('circle')!
++    const [tip, head] = container.querySelectorAll('.commit-history > svg > circle')
++    expect(node.getAttribute('cx')).not.toBe(tip!.getAttribute('cx'))
++    expect(node.getAttribute('cx')).toBe(head!.getAttribute('cx'))
++    expect(head!.getAttribute('cx')).toBe(container.querySelectorAll('.commit-history > svg > circle')[2]!.getAttribute('cx'))
++    expect(group.querySelector('path')!.getAttribute('d')).toEndWith(`${head!.getAttribute('cx')},${head!.getAttribute('cy')}`)
++    expect(screen.getByRole('link', { name: /Uncommitted changes/ }).getAttribute('href')).toBe('/working')
++    fireEvent.click(screen.getByRole('button', { name: 'Go to HEAD · on dev' }))
++    expect(document.activeElement?.textContent).toContain('checked out')
++  })
++  test('uses the same lane for HEAD on the first row and identifies a detached checkout', () => {
++    const { container } = render(<CommitGraph commits={graph} remotes={[]} workingChanges={{
++      working: { ...working, branch: null, head: graph[0]!.hash },
++    }} />)
++    expect(container.querySelector('[data-worktree-base] circle')!.getAttribute('cx')).toBe(
++      container.querySelector('.commit-history > svg > circle')!.getAttribute('cx'))
++    expect(screen.getByText('detached at aaa1111')).toBeTruthy()
++  })
++  test('draws no parent for a clean tree, unborn HEAD or a base outside the loaded history', () => {
++    for (const tree of [{ ...working, files: [] }, { ...working, head: null }, { ...working, head: 'def4567' }]) {
++      const view = render(<CommitGraph commits={graph} remotes={[]} workingChanges={{ working: tree }} />)
++      expect(view.container.querySelector('[data-worktree-base]')).toBeNull()
++      view.unmount()
++    }
++  })
++})
+diff --git a/src/components/CommitGraph.tsx b/src/components/CommitGraph.tsx
+index f3a23d2..237109e 100644
+--- a/src/components/CommitGraph.tsx
++++ b/src/components/CommitGraph.tsx
+@@ -7,68 +7,34 @@ import {
+   type KeyboardEvent,
+   type ReactNode,
+ } from 'react'
++import { formatCommitDate } from '../lib/commitDate'
+ import type { GitCommit } from '../../shared/git.schema'
+ import { computeGraphLayout } from '../../shared/graphLayout'
+ import { fuzzyHighlight, type FuzzyHighlight } from '../../shared/fuzzy'
+ import { groupRefDecorations, type RefGroup } from '../../shared/refGroup'
+ import { CommitRefRow } from './RefPill'
+ 
+-// The reusable commit-graph view: commits in, SVG + rows out. It owns no data
+-// fetching and no app chrome, so it can be lifted into another host
+-// (nightshift-ui) as-is. Rendering geometry and behaviour are the parity port
+-// of the mission-control-center prototype (git-graph/index.html @ 9f74265).
++import { UncommittedChangesRow, type UncommittedChangesRowProps } from './UncommittedChangesRow'
++import { GRAPH_NODE_COLUMN_X, LANE_GAP, NODE_RADIUS, ROW_CONTENT_GAP, ROW_HEIGHT, graphContentLeft } from '../lib/graphGeometry'
++export { GRAPH_NODE_COLUMN_X, NODE_RADIUS, ROW_HEIGHT, graphColumnWidth, graphContentLeft, laneX } from '../lib/graphGeometry'
+ 
+-export const ROW_HEIGHT = 28
+-const LANE_GAP = 16
+-const X_OFFSET = 16
+-export const NODE_RADIUS = 5
++// The graph owns row and lane rendering. Its host supplies Git data and actions.
+ 
+ // Distinct lane hues, cycled by lane index. The values live in the theme tokens
+ // (`--lane-*` in theme.css) so they retune per color theme — the dark set reads
+ // on the dark canvas, the light override keeps its contrast on white — the same
+ // way the SVG already reads `var(--color-canvas)` for node fills below.
+-const LANE_COUNT = 10
++const LANE_COUNT = 12
+ export const laneColor = (laneIndex: number) => `var(--lane-${laneIndex % LANE_COUNT})`
+ 
+-export const laneX = (lane: number) => X_OFFSET + lane * LANE_GAP
+-const baseRowY = (row: number) => row * ROW_HEIGHT + ROW_HEIGHT / 2
+-
+-// The gap between the graph column and a row's text content.
+-const ROW_CONTENT_GAP = 8
+-
+-/** Total width of the graph column for a lane count — the SVG width and the gutter. */
+-export function graphColumnWidth(laneCount: number): number {
+-  return X_OFFSET * 2 + Math.max(0, laneCount - 1) * LANE_GAP
+-}
+-
+-/**
+- * Left offset where a row's text content (refs/subject) begins for a given lane
+- * count — the exact padding the commit rows use. Exported so a host can align a
+- * non-commit row (the working-tree node above HEAD) with the commit subjects
+- * instead of guessing a fixed inset that drifts as lanes are added.
+- */
+-export function graphContentLeft(laneCount: number): number {
+-  return graphColumnWidth(laneCount) + ROW_CONTENT_GAP
+-}
+-
+-/** X of the node column (lane 0) — where a host aligns a leading marker with the graph's dots. */
+-export const GRAPH_NODE_COLUMN_X = X_OFFSET
+-
+-// Curve from a child node down to a parent node. When lanes differ, complete
+-// the horizontal shift inside the first row (a smooth elbow) then run straight
+-// down the parent's lane — so long edges never diagonally cross other columns.
+-// Takes explicit y for both ends so the caller can offset the rows below an
+-// inline commit-detail expansion without this geometry knowing about it — an
+-// edge that spans the expansion just runs its straight segment down the gap.
+-function edgePath(childLane: number, startY: number, parentLane: number, endY: number) {
+-  const startX = laneX(childLane)
+-  const endX = laneX(parentLane)
+-  if (childLane === parentLane) return `M${startX},${startY} L${endX},${endY}`
+-  const dip = Math.min(ROW_HEIGHT, endY - startY)
+-  const elbowY = startY + dip
+-  let path = `M${startX},${startY} C${startX},${startY + dip * 0.5} ${endX},${startY + dip * 0.5} ${endX},${elbowY}`
+-  if (elbowY < endY) path += ` L${endX},${endY}`
+-  return path
++// Enter a merge parent’s line near the child; leave a first-parent line
++// near its actual fork. The long section stays vertical, even across detail.
++function edgePath(x: number, y: number, rail: number, endX: number, endY: number) {
++  const bend = Math.min(ROW_HEIGHT, (endY - y) / (x !== rail && rail !== endX ? 2 : 1))
++  let path = `M${x},${y}`
++  if (x !== rail) path += ` C${x},${y + bend / 2} ${rail},${y + bend / 2} ${rail},${y + bend}`
++  if (rail === endX) return path + ` L${endX},${endY}`
++  return path + ` V${endY - bend} C${rail},${endY - bend / 2} ${endX},${endY - bend / 2} ${endX},${endY}`
+ }
+ 
+ /**
+@@ -116,6 +82,8 @@ const isContextMenuKey = (event: KeyboardEvent) =>
+ export type CommitGraphProps = {
+   /** Commits in topological order (children before all of their parents). */
+   commits: GitCommit[]
++  /** Width including the gap before the description column. */
++  columnWidth?: number
+   /**
+    * The repository's remote names (`CommitLog.remotes`), which arrive on the
+    * same payload as the commits. Ref decorations are grouped against them, so a
+@@ -127,14 +95,18 @@ export type CommitGraphProps = {
+    * about a ref that may not exist.
+    */
+   remotes: string[]
++  /** Optional working tree and the action that opens its diff. */
++  workingChanges?: Omit<UncommittedChangesRowProps, 'contentLeft' | 'onJumpToBase'>
+   /** Fuzzy search query; matching rows highlight, the rest dim. */
+   searchQuery?: string
++  matchIndex?: number
+   /** Reports derived numbers for host chrome (readouts). Pass a stable callback. */
+   onStats?: (stats: CommitGraphStats) => void
+   /** Hash of the highlighted row; null when nothing is selected. */
+   selectedHash?: string | null
+   /** Called when a row is activated by click or keyboard. */
+   onSelectCommit?: (commit: GitCommit) => void
++  onCompareCommit?: (commit: GitCommit) => void
+   /**
+    * Detail to expand in-flow directly beneath the selected row (the app's
+    * inline commit-detail view). When set and a row is selected, the graph
+@@ -155,22 +127,31 @@ export type CommitGraphProps = {
+ 
+ export function CommitGraph({
+   commits,
++  columnWidth,
+   remotes,
++  workingChanges,
+   searchQuery = '',
++  matchIndex = 0,
+   onStats,
+   selectedHash = null,
+   onSelectCommit,
++  onCompareCommit,
+   selectedDetail = null,
+   onContextMenu,
+ }: CommitGraphProps) {
+-  const layout = useMemo(() => computeGraphLayout(commits), [commits])
++  const baseHash = workingChanges?.working.files.length ? workingChanges.working.head : null
++  const baseRow = useMemo(() => baseHash ? commits.findIndex(commit =>
++    commit.hash === baseHash || commit.fullHash === baseHash || commit.fullHash.startsWith(baseHash)
++  ) : -1, [baseHash, commits])
++  const layout = useMemo(() => computeGraphLayout(commits, commits[baseRow]?.hash), [commits, baseRow])
++  const laneCount = layout.laneCount
+   const visibleHashes = useMemo(() => new Set(commits.map((commit) => commit.hash)), [commits])
+ 
+   const rows = useMemo(
+     () =>
+       commits.map((commit) => {
+         const subject = fuzzyHighlight(commit.subject, searchQuery)
+-        const hash = fuzzyHighlight(commit.hash, searchQuery)
++        const hash = fuzzyHighlight((commit.fullHash || commit.hash).slice(0, 8), searchQuery)
+         const author = fuzzyHighlight(commit.author, searchQuery)
+         // One pill per ref identity, not per decoration: a branch and the
+         // remotes pointing at the same commit are a single ref.
+@@ -181,36 +162,40 @@ export function CommitGraph({
+           hash,
+           author,
+           refGroups,
+-          matched: subject.matched || hash.matched || author.matched,
++          matched: subject.matched || hash.matched || author.matched ||
++            (!!searchQuery && commit.fullHash.startsWith(searchQuery.toLowerCase())) ||
++            commit.refs.some(ref => fuzzyHighlight(ref, searchQuery).matched),
+         }
+       }),
+     [commits, remotes, searchQuery],
+   )
+ 
+-  const matchCount = searchQuery
+-    ? rows.reduce((count, row) => count + (row.matched ? 1 : 0), 0)
+-    : null
++  const matchingRows = useMemo(() => searchQuery ? rows.flatMap((row, i) => row.matched ? [i] : []) : [], [rows, searchQuery])
++  const matchCount = searchQuery ? matchingRows.length : null
+ 
+   useEffect(() => {
+-    onStats?.({ laneCount: layout.laneCount, matchCount })
+-  }, [layout.laneCount, matchCount, onStats])
++    onStats?.({ laneCount, matchCount })
++  }, [laneCount, matchCount, onStats])
+ 
+-  // Bring the first match into view when the query changes.
++  // Find next and previous both keep the active match in view.
+   const rowsContainerRef = useRef<HTMLDivElement>(null)
+-  const firstMatchRow = searchQuery ? rows.findIndex((row) => row.matched) : -1
++  const currentMatchRow = matchingRows[matchIndex] ?? -1
+   useEffect(() => {
+-    if (firstMatchRow < 0) return
+-    rowsContainerRef.current?.children[firstMatchRow]?.scrollIntoView({ block: 'center' })
+-  }, [searchQuery, firstMatchRow])
++    if (currentMatchRow < 0) return
++    rowsContainerRef.current?.children[currentMatchRow]?.scrollIntoView({ block: 'center' })
++  }, [searchQuery, currentMatchRow])
+ 
+   // Keep the selected row reachable when selection moves from outside the list
+   // (keyboard, or following a parent hash from the detail panel). `nearest`
+   // means clicking a row that is already visible never scrolls the graph.
+   const selectedRow = selectedHash === null ? -1 : commits.findIndex((commit) => commit.hash === selectedHash)
++  const lastSelection = useRef<string | null>(null)
+   useEffect(() => {
+-    if (selectedRow < 0) return
+-    rowsContainerRef.current?.children[selectedRow]?.scrollIntoView({ block: 'nearest' })
+-  }, [selectedRow])
++    if (selectedRow >= 0 && selectedHash !== lastSelection.current) {
++      rowsContainerRef.current?.children[selectedRow]?.scrollIntoView({ block: 'nearest' })
++    }
++    lastSelection.current = selectedHash
++  }, [selectedRow, selectedHash])
+ 
+   // The row after which the inline commit-detail view expands, and its measured
+   // height. Everything below this row is pushed down by the DOM automatically;
+@@ -236,14 +221,28 @@ export function CommitGraph({
+     return () => observer.disconnect()
+   }, [detailAfterRow])
+ 
++  const jumpToBase = () => {
++    const target = rowsContainerRef.current?.children[baseRow]?.querySelector('button')
++    target?.focus({ preventScroll: true })
++    target?.scrollIntoView({ block: 'center' })
++  }
+   const rowY = (row: number) =>
+-    baseRowY(row) + (detailAfterRow >= 0 && row > detailAfterRow ? detailHeight : 0)
++    (row + (workingChanges ? 1 : 0) + 0.5) * ROW_HEIGHT + (detailAfterRow >= 0 && row > detailAfterRow ? detailHeight : 0)
++
++  const contentLeft = columnWidth ?? graphContentLeft(laneCount)
++  const graphWidth = contentLeft - ROW_CONTENT_GAP
++  const laneSpacing = contentLeft === graphContentLeft(laneCount) ? LANE_GAP
++    : Math.max(0, graphWidth - 2 * GRAPH_NODE_COLUMN_X) / Math.max(1, laneCount - 1)
++  const nodeX = (lane: number) => GRAPH_NODE_COLUMN_X + lane * laneSpacing
++  const totalHeight = (commits.length + (workingChanges ? 1 : 0)) * ROW_HEIGHT + (detailAfterRow >= 0 ? detailHeight : 0)
+ 
+-  const graphWidth = graphColumnWidth(layout.laneCount)
+-  const totalHeight = commits.length * ROW_HEIGHT + (detailAfterRow >= 0 ? detailHeight : 0)
++  const headX = baseRow >= 0 ? nodeX(layout.placements[baseRow]!.lane) : 0
++  const workingX = GRAPH_NODE_COLUMN_X
++  const workingY = ROW_HEIGHT / 2
++  const headY = rowY(baseRow)
+ 
+   return (
+-    <div className="relative">
++    <div className="commit-history relative">
+       <svg
+         className="pointer-events-none absolute top-0 left-0 z-10"
+         width={graphWidth}
+@@ -253,56 +252,76 @@ export function CommitGraph({
+         {layout.links.map((link, linkIndex) => (
+           <path
+             key={linkIndex}
+-            d={edgePath(link.childLane, rowY(link.childRow), link.parentLane, rowY(link.parentRow))}
++            d={edgePath(nodeX(link.childLane), rowY(link.childRow), nodeX(link.rail), nodeX(link.parentLane), rowY(link.parentRow))}
+             fill="none"
+-            stroke={laneColor(link.parentLane)}
++            stroke={laneColor(link.color)}
+             strokeWidth={2}
+           />
+         ))}
++        {baseRow >= 0 && (
++          <g data-worktree-base={commits[baseRow]!.hash}>
++            <path
++              d={`M${workingX},${workingY} L${headX},${headY}`}
++              fill="none" stroke="var(--color-dim)" strokeWidth={2}
++            />
++            <circle cx={workingX} cy={workingY} r={NODE_RADIUS} fill="var(--color-canvas)" stroke="var(--color-dim)" strokeWidth={2} />
++          </g>
++        )}
+         {/* Halo marking the selected commit's node, drawn under the nodes. */}
+         {selectedRow >= 0 && (
+           <circle
+-            cx={laneX(layout.placements[selectedRow]!.lane)}
++            cx={nodeX(layout.placements[selectedRow]!.lane)}
+             cy={rowY(selectedRow)}
+             r={NODE_RADIUS + 4}
+             fill="none"
+-            stroke={laneColor(layout.placements[selectedRow]!.lane)}
++            stroke={laneColor(layout.placements[selectedRow]!.color)}
+             strokeWidth={1.5}
+             opacity={0.55}
+           />
+         )}
+         {commits.map((commit, row) => {
+           const lane = layout.placements[row]!.lane
++          const nodeColor = laneColor(layout.placements[row]!.color)
+           const isMerge =
+             commit.parents.filter((parentHash) => visibleHashes.has(parentHash)).length > 1
+           return (
+             <circle
+               key={commit.hash}
+-              cx={laneX(lane)}
++              cx={nodeX(lane)}
+               cy={rowY(row)}
+               r={NODE_RADIUS}
+-              fill={isMerge ? 'var(--color-canvas)' : laneColor(lane)}
+-              stroke={isMerge ? laneColor(lane) : 'var(--color-canvas)'}
+-              strokeWidth={isMerge ? 2 : 1.5}
++              fill={isMerge ? 'var(--color-canvas)' : nodeColor}
++              stroke={nodeColor}
++              strokeWidth={isMerge ? 2 : 0}
+             />
+           )
+         })}
+       </svg>
+ 
++      {workingChanges && (
++        <UncommittedChangesRow {...workingChanges} contentLeft={contentLeft} onJumpToBase={baseRow >= 0 ? jumpToBase : undefined} />
++      )}
+       <div ref={rowsContainerRef} className="relative">
+         {/* One wrapper per row keeps children[row] stable for scrollIntoView even
+             when the inline detail is inserted after the selected row. */}
+         {rows.map(({ commit, subject, hash, author, refGroups, matched }, row) => (
+-          <div key={`${commit.hash}-${row}`}>
++          <div key={commit.fullHash || commit.hash}>
+             <button
+               type="button"
+               aria-current={commit.hash === selectedHash ? 'true' : undefined}
+               aria-keyshortcuts={onContextMenu ? 'Shift+F10' : undefined}
+-              className={`flex w-full cursor-pointer items-center gap-2 pr-4 text-left whitespace-nowrap hover:bg-rowhover ${
++              data-find-current={row === currentMatchRow || undefined}
++              data-merge={commit.parents.length > 1 || undefined}
++              data-head={refGroups.some(group => group.isHead) || undefined}
++              className={`commit-history-row flex w-full cursor-pointer items-center gap-2 pr-4 text-left whitespace-nowrap hover:bg-rowhover ${
+                 commit.hash === selectedHash ? 'bg-rowselected' : ''
+               } ${searchQuery && !matched ? SEARCH_DIMMED_CLASS : ''}`}
+-              style={{ height: ROW_HEIGHT, paddingLeft: graphContentLeft(layout.laneCount) }}
+-              onClick={() => onSelectCommit?.(commit)}
++              style={{ height: ROW_HEIGHT, paddingLeft: contentLeft }}
++              title={onCompareCommit ? '⌘-click or Ctrl-click to compare with the selected commit' : undefined}
++              onClick={event => {
++                if (onCompareCommit && (event.metaKey || event.ctrlKey) && commit.hash !== selectedHash) onCompareCommit(commit)
++                else onSelectCommit?.(commit)
++              }}
+               onContextMenu={
+                 onContextMenu &&
+                 ((event) => {
+@@ -326,7 +345,7 @@ export function CommitGraph({
+                     commit,
+                     refGroups,
+                     focusedGroup: null,
+-                    anchor: { x: bounds.left + graphContentLeft(layout.laneCount), y: bounds.bottom },
++                    anchor: { x: bounds.left + contentLeft, y: bounds.bottom },
+                   })
+                 })
+               }
+@@ -335,7 +354,8 @@ export function CommitGraph({
+                   in CommitRefRow rather than re-placed per surface (ADR-0027). */}
+               <CommitRefRow
+                 groups={refGroups}
+-                laneColor={laneColor(layout.placements[row]!.lane)}
++                searchQuery={searchQuery}
++                laneColor={laneColor(layout.placements[row]!.color)}
+                 onRefContextMenu={
+                   onContextMenu &&
+                   ((group, event) =>
+@@ -347,17 +367,13 @@ export function CommitGraph({
+                     }))
+                 }
+               />
+-              <span className="min-w-0 flex-1 truncate">
++              <span className="commit-subject min-w-0 flex-1 truncate" title={commit.subject}>
+                 <FuzzySegments highlight={subject} />
+               </span>
+-              <span className="shrink-0 font-mono text-[11.5px] text-faint">
+-                <span className="text-dim">
+-                  <FuzzySegments highlight={hash} />
+-                </span>
+-                <span className="mx-1.5 opacity-40">·</span>
+-                <FuzzySegments highlight={author} />
+-                <span className="mx-1.5 opacity-40">·</span>
+-                {commit.date}
++              <span className="commit-metadata">
++                <time className="commit-date" dateTime={commit.date} title={commit.date}>{formatCommitDate(commit.date)}</time>
++                <span className="commit-author truncate" title={commit.author}><FuzzySegments highlight={author} /></span>
++                <span className="commit-hash" title={commit.fullHash}><FuzzySegments highlight={hash} /></span>
+               </span>
+             </button>
+             {/* Inline commit detail, expanded in-flow beneath its row. Indented
+diff --git a/src/components/MultiFileDiffView.tsx b/src/components/MultiFileDiffView.tsx
+index feaaa7f..e1b7033 100644
+--- a/src/components/MultiFileDiffView.tsx
++++ b/src/components/MultiFileDiffView.tsx
+@@ -1,4 +1,4 @@
+-import { useCallback, useEffect, useRef, useState } from 'react'
++import { useEffect, useRef, useState } from 'react'
+ import { IconChevronDown, IconChevronRight } from '@tabler/icons-react'
+ import type { CommitFileChange, FileDiff as FileDiffPayload } from '../../shared/git.schema'
+ import { FileDiff } from './FileDiff'
+@@ -22,6 +22,7 @@ const anchorId = (index: number) => `file-${index}`
+ type LazyFileDiffSectionProps = {
+   file: CommitFileChange
+   index: number
++  revision?: string
+   loadFileDiff: (file: CommitFileChange) => Promise<FileDiffPayload>
+   mode: 'unified' | 'split'
+   diffViewTheme: 'light' | 'dark'
+@@ -34,44 +35,39 @@ type LoadState =
+   | { status: 'error'; message: string }
+ 
+ /** One file's diff, loaded the moment its section nears the viewport. */
+-function LazyFileDiffSection({ file, index, loadFileDiff, mode, diffViewTheme }: LazyFileDiffSectionProps) {
++function LazyFileDiffSection({ file, index, loadFileDiff, mode, diffViewTheme, revision }: LazyFileDiffSectionProps) {
+   const [isCollapsed, setIsCollapsed] = useState(false)
+   const [load, setLoad] = useState<LoadState>({ status: 'idle' })
+   const containerRef = useRef<HTMLDivElement>(null)
+-  const hasRequested = useRef(false)
+-
+-  const startLoad = useCallback(() => {
+-    if (hasRequested.current || file.binary) return
+-    hasRequested.current = true
+-    setLoad({ status: 'loading' })
+-    loadFileDiff(file)
+-      .then((diff) => setLoad({ status: 'ready', diff }))
+-      .catch((loadError: Error) => setLoad({ status: 'error', message: loadError.message }))
+-  }, [file, loadFileDiff])
++  const request = useRef({ file, loadFileDiff })
++  request.current = { file, loadFileDiff }
+ 
+   useEffect(() => {
+     if (file.binary) return
++    let current = true
++    async function read() {
++      const { file, loadFileDiff } = request.current
++      try {
++        const diff = await loadFileDiff(file)
++        if (current) setLoad({ status: 'ready', diff })
++      } catch (error) {
++        if (current) setLoad({ status: 'error', message: String(error instanceof Error ? error.message : error) })
++      }
++    }
+     const node = containerRef.current
+-    // No observer (older browsers, the test DOM): load straight away rather than
+-    // leaving the section forever pending.
+-    if (node === null || typeof IntersectionObserver === 'undefined') {
+-      startLoad()
+-      return
++    if (!node || typeof IntersectionObserver === 'undefined') {
++      void read()
++      return () => { current = false }
+     }
+-    const observer = new IntersectionObserver(
+-      (entries) => {
+-        if (entries.some((entry) => entry.isIntersecting)) {
+-          startLoad()
+-          observer.disconnect()
+-        }
+-      },
+-      // Start fetching a little before the section is actually visible so the
+-      // diff is usually built by the time it scrolls in.
+-      { rootMargin: '400px 0px' },
+-    )
++    const observer = new IntersectionObserver(entries => {
++      if (current && entries.some(entry => entry.isIntersecting)) {
++        observer.disconnect()
++        void read()
++      }
++    }, { rootMargin: '400px 0px' })
+     observer.observe(node)
+-    return () => observer.disconnect()
+-  }, [file.binary, startLoad])
++    return () => { current = false; observer.disconnect() }
++  }, [file.binary, file.path, revision])
+ 
+   const ChevronIcon = isCollapsed ? IconChevronRight : IconChevronDown
+   const bodyId = `${anchorId(index)}-body`
+@@ -121,6 +117,8 @@ function LazyFileDiffSection({ file, index, loadFileDiff, mode, diffViewTheme }:
+ }
+ 
+ export type MultiFileDiffViewProps = {
++  /** Reload visible patches when a mutable change set moves. */
++  revision?: string
+   files: CommitFileChange[]
+   filesTruncated: boolean
+   /** How the host fetches one file's diff — the view calls it lazily per section. */
+@@ -157,6 +155,7 @@ export type MultiFileDiffViewProps = {
+ }
+ 
+ export function MultiFileDiffView({
++  revision,
+   files,
+   filesTruncated,
+   loadFileDiff,
+@@ -234,6 +233,7 @@ export function MultiFileDiffView({
+             key={`${file.previousPath ?? ''}${file.path}`}
+             file={file}
+             index={index}
++            revision={revision}
+             loadFileDiff={loadFileDiff}
+             mode={mode}
+             diffViewTheme={diffViewTheme}
+diff --git a/src/components/RefJump.test.tsx b/src/components/RefJump.test.tsx
+new file mode 100644
+index 0000000..28692f0
+--- /dev/null
++++ b/src/components/RefJump.test.tsx
+@@ -0,0 +1,21 @@
++import { afterEach, expect, test } from 'bun:test'
++import { cleanup, fireEvent, render, screen } from '@testing-library/react'
++import type { GitCommit } from '../../shared/git.schema'
++import { RefJump } from './RefJump'
++
++afterEach(cleanup)
++test('jumps to the commit carrying a local, remote, or tag ref', () => {
++  const commit: GitCommit = {
++    fullHash: 'a'.repeat(40), hash: 'aaaaaaa', parents: [], refs: ['HEAD -> main', 'origin/main'],
++    subject: 'subject', date: '2026-12-07', author: 'Author',
++  }
++  let selected = ''
++  render(<RefJump commits={[commit, { ...commit, hash: 'bbbbbbb', refs: ['tag: v1', 'origin/topic'] }]}
++    remotes={['origin']} onSelect={hash => { selected = hash }} />)
++  const input = screen.getByRole('combobox', { name: 'Jump to branch or tag' })
++  expect(screen.getByRole('group', { name: 'Branches' }).textContent).toContain('main (origin) · HEAD')
++  expect(screen.getByRole('group', { name: 'Tags' }).textContent).toBe('v1')
++  expect(screen.getByRole('group', { name: 'Remotes' }).textContent).toBe('origin/topic')
++  fireEvent.change(input, { target: { value: 'bbbbbbb' } })
++  expect(selected).toBe('bbbbbbb')
++})
+diff --git a/src/components/RefJump.tsx b/src/components/RefJump.tsx
+new file mode 100644
+index 0000000..bec6d7f
+--- /dev/null
++++ b/src/components/RefJump.tsx
+@@ -0,0 +1,45 @@
++import { useMemo } from 'react'
++import type { GitCommit } from '../../shared/git.schema'
++import { groupRefDecorations, refGroupLabel } from '../../shared/refGroup'
++
++export function RefJump({ commits, remotes, onSelect }: {
++  commits: GitCommit[]
++  remotes: string[]
++  onSelect: (hash: string) => void
++}) {
++  const sections = useMemo(() => {
++    type Item = { label: string; hash: string; current: boolean }
++    const items: Record<'Branches' | 'Remotes' | 'Tags', Item[]> = { Branches: [], Remotes: [], Tags: [] }
++    for (const commit of commits) {
++      for (const group of groupRefDecorations(commit.refs, remotes)) {
++        const section = group.kind === 'tag' ? items.Tags : group.kind === 'remote' ? items.Remotes : items.Branches
++        const { text, markerRemotes } = refGroupLabel(group)
++        const label = markerRemotes.length ? `${text} (${markerRemotes.join(', ')})` : text
++        section.push({ label, hash: commit.hash, current: group.isHead })
++      }
++    }
++    return Object.entries(items).filter(([, entries]) => entries.length).map(([title, entries]) => ({
++      title, entries: entries.sort((a, b) => Number(b.current) - Number(a.current) || a.label.localeCompare(b.label)),
++    }))
++  }, [commits, remotes])
++
++  return (
++    <select
++      aria-label="Jump to branch or tag"
++      title={sections.length ? 'Jump to a branch or tag in the loaded history' : 'No refs in the loaded history'}
++      className="max-w-44 rounded-md border border-line bg-canvas px-2 py-1 text-dim disabled:opacity-45"
++      disabled={!sections.length}
++      value=""
++      onChange={event => onSelect(event.currentTarget.value)}
++    >
++      <option value="" disabled>Branch / tag…</option>
++      {sections.map(({ title, entries }) => (
++        <optgroup label={title} key={title}>
++          {entries.map(({ label, hash, current }) => (
++            <option key={JSON.stringify([label, hash])} value={hash}>{current ? `${label} · HEAD` : label}</option>
++          ))}
++        </optgroup>
++      ))}
++    </select>
++  )
++}
+diff --git a/src/components/RefPill.tsx b/src/components/RefPill.tsx
+index 587f84c..e3a99c1 100644
+--- a/src/components/RefPill.tsx
++++ b/src/components/RefPill.tsx
+@@ -1,4 +1,6 @@
+-import { Fragment, type MouseEvent, type ReactNode } from 'react'
++import { IconGitBranch, IconGitCommit, IconTag } from '@tabler/icons-react'
++import { fuzzyHighlight } from '../../shared/fuzzy'
++import { Fragment, type CSSProperties, type MouseEvent, type ReactNode } from 'react'
+ import { refGroupLabel, refGroupTitle, type RefGroup } from '../../shared/refGroup'
+ 
+ // Git ref decorations render on two surfaces — graph rows and the commit
+@@ -25,9 +27,12 @@ import { refGroupLabel, refGroupTitle, type RefGroup } from '../../shared/refGro
+ //     ADR-0027 names, and the failure this repo already paid for once with the
+ //     working-tree row.
+ 
++const refIcons = { head: IconGitCommit, branch: IconGitBranch, remote: IconGitBranch, tag: IconTag }
++
+ export type RefPillProps = {
+   /** One grouped ref — build these with `groupRefDecorations(commit.refs, remotes)`. */
+   group: RefGroup
++  searchQuery?: string
+   children?: ReactNode
+   /**
+    * Opens the host's context menu for this ref. When set, a right-click on the
+@@ -55,7 +60,7 @@ export type RefPillProps = {
+  * agreement with anything — it is simply that remote's branch, so it keeps the
+  * qualified name git printed (`origin/feature`) and gains no segments.
+  */
+-export function RefPill({ group, children, onContextMenu }: RefPillProps) {
++export function RefPill({ group, children, onContextMenu, searchQuery }: RefPillProps) {
+   const { text, markerRemotes } = refGroupLabel(group)
+   // A checked-out branch reads as HEAD, the way it did before its remotes were
+   // folded in — the marker is additive, it never replaces the kind.
+@@ -63,6 +68,8 @@ export function RefPill({ group, children, onContextMenu }: RefPillProps) {
+   // Only a local branch is ever *checked out*: a detached HEAD is on no branch
+   // at all and names itself `HEAD` in the pill already.
+   const isCheckedOut = group.kind === 'branch' && group.isHead
++  const Icon = refIcons[group.kind]
++  const isMatch = searchQuery && group.decorations.some(ref => fuzzyHighlight(ref, searchQuery).matched)
+   const isSegmented = markerRemotes.length > 0
+   const className = ['ref-pill', `ref-${kindClass}`]
+   if (isSegmented) className.push('ref-segmented')
+@@ -77,6 +84,7 @@ export function RefPill({ group, children, onContextMenu }: RefPillProps) {
+     <span
+       className={className.join(' ')}
+       title={refGroupTitle(group)}
++      data-ref-match={isMatch || undefined}
+       onContextMenu={
+         onContextMenu &&
+         ((event) => {
+@@ -86,7 +94,10 @@ export function RefPill({ group, children, onContextMenu }: RefPillProps) {
+         })
+       }
+     >
+-      {isSegmented ? <span className="ref-segment">{text}</span> : text}
++      <span className={isSegmented ? 'ref-label ref-segment' : 'ref-label'}>
++        <Icon size={12} stroke={2} aria-hidden />
++        {text}
++      </span>
+       {markerRemotes.map((remoteName) => (
+         <Fragment key={remoteName}>
+           {/* The space is deliberate: a whitespace-only flex item does not
+@@ -143,6 +154,7 @@ export type CommitRefRowProps = {
+    * renders nothing at all, not an empty box that still eats the row's gap.
+    */
+   groups: RefGroup[]
++  searchQuery?: string
+   /**
+    * The row's lane colour (`var(--lane-N)`), which the checked-out ring adopts
+    * so it reads as belonging to the branch line drawn beside it.
+@@ -170,23 +182,25 @@ export type CommitRefRowProps = {
+  * nightshift-ui's panel — and a host aligning its own non-commit row beside the
+  * graph gets the same cluster instead of a hand-rolled dot that drifts from it.
+  */
+-export function CommitRefRow({ groups, laneColor, onRefContextMenu }: CommitRefRowProps) {
++export function CommitRefRow({ groups, laneColor, onRefContextMenu, searchQuery }: CommitRefRowProps) {
+   if (groups.length === 0) return null
+   const checkedOutBranch =
+     groups.find((group) => group.kind === 'branch' && group.isHead)?.name ?? null
+ 
++  const branchThenTag = [...groups.filter(group => group.kind !== 'tag'), ...groups.filter(group => group.kind === 'tag')]
+   return (
+-    <span className="inline-flex shrink-0 items-center gap-1.5">
++    <span className="commit-ref-list inline-flex items-center gap-1" style={{ '--ref-lane': laneColor } as CSSProperties}>
+       {/* The ring leads the row's refs, in the row and not on the SVG node —
+           that ring marks the *selected* commit, and two rings of one shape
+           would blur the two. */}
+       {checkedOutBranch !== null && (
+         <CheckedOutMarker branchName={checkedOutBranch} color={laneColor} />
+       )}
+-      {groups.map((group) => (
++      {branchThenTag.map((group) => (
+         <RefPill
+           key={`${group.kind}:${group.name}`}
+           group={group}
++          searchQuery={searchQuery}
+           onContextMenu={onRefContextMenu && ((event) => onRefContextMenu(group, event))}
+         />
+       ))}
+diff --git a/src/components/UncommittedChangesRow.tsx b/src/components/UncommittedChangesRow.tsx
+index 8840042..4436a57 100644
+--- a/src/components/UncommittedChangesRow.tsx
++++ b/src/components/UncommittedChangesRow.tsx
+@@ -1,28 +1,9 @@
+-import { IconCircleCheck, IconPencil } from '@tabler/icons-react'
++import { IconArrowDownRight, IconCircleCheck, IconPencil } from '@tabler/icons-react'
+ import type { WorkingTree } from '../../shared/git.schema'
+-import { GRAPH_NODE_COLUMN_X, ROW_HEIGHT } from './CommitGraph'
++import { GRAPH_NODE_COLUMN_X, ROW_HEIGHT } from '../lib/graphGeometry'
+ import { FileLineStats } from './fileStatus'
+ 
+-// The graph's "Uncommitted changes" node — a synthetic row above HEAD, the way
+-// mhutchie's Git Graph and GitKraken mark the working tree at the top of
+-// history. It is rendered outside CommitGraph so the pinned layout algorithm
+-// never sees a non-commit. The leading glyph states which it is at a glance: a
+-// pencil (matching the /working tab's own header) when there are edits to view,
+-// a check when the tree is clean — never an ambiguous dashed ring that reads as
+-// a spinner or as pending changes. ADR-0022: real icons, not hand-drawn markers.
+-// The text is inset by `graphContentLeft(laneCount)` — the exact padding the
+-// commit rows use — so it lines up with the commit subjects below, and the icon
+-// sits in the graph gutter aligned to the node column. ADR-0031: adjacent to the
+-// history it summarises. ADR-0025: when the tree is clean the control stays
+-// visible and explains that there is nothing to open, rather than vanishing.
+-//
+-// It lives in the components barrel rather than in `App.tsx` because it is read
+-// on **two** surfaces (ADR-0026 / ADR-0027 — the unit of sharing is the
+-// invariant): the standalone graph shell here, and nightshift-ui's
+-// `<GitGraphPanel>`, which mounts the same fetch-free render layer over a Vite
+-// source-alias. It stayed app-local through its first three commits and so was
+-// simply absent from the host — the whole feature was invisible in nightshift-ui
+-// while looking present in this repo.
++// The working-tree summary is also usable in hosts without a commit graph.
+ const MARKER_SIZE = 16
+ const markerStyle = { left: GRAPH_NODE_COLUMN_X - MARKER_SIZE / 2 }
+ 
+@@ -31,6 +12,8 @@ const ROW_CLASS = 'relative flex items-center gap-2 border-b border-line pr-4'
+ export type UncommittedChangesRowProps = {
+   /** The repository's uncommitted changes, as the working-tree route reports them. */
+   working: WorkingTree
++  /** The graph draws the working node and its edge to HEAD. */
++  onJumpToBase?: () => void
+   /**
+    * Left inset for the text, matching the commit rows' `graphContentLeft` for
+    * the graph's current lane count.
+@@ -54,6 +37,7 @@ export type UncommittedChangesRowProps = {
+ export function UncommittedChangesRow({
+   working,
+   contentLeft,
++  onJumpToBase,
+   href = null,
+   onOpen = null,
+ }: UncommittedChangesRowProps) {
+@@ -83,52 +67,38 @@ export function UncommittedChangesRow({
+   }
+ 
+   const label = `view ${fileCount} uncommitted change${fileCount === 1 ? '' : 's'}`
+-  const body = (
++  const baseLabel = working.branch ? `on ${working.branch}` : `detached at ${working.head}`
++  const changeText = (
+     <>
+-      <IconPencil
+-        size={MARKER_SIZE}
+-        className="absolute top-1/2 -translate-y-1/2 text-accent"
+-        style={markerStyle}
+-        aria-hidden
+-      />
+-      <span className="min-w-0 flex-1 truncate text-left text-[12px] text-accent">
+-        Uncommitted changes
+-        <span className="ml-2 text-faint">
+-          {fileCount} file{fileCount === 1 ? '' : 's'}
+-          {working.filesTruncated && '+'}
+-        </span>
+-      </span>
+-      <FileLineStats additions={additions} deletions={deletions} />
++      <span className="font-semibold text-fg">Uncommitted changes</span>
++      <span className="ml-2 text-dim">{fileCount} file{fileCount === 1 ? '' : 's'}{working.filesTruncated && '+'}</span>
+     </>
+   )
+-
+-  // A handler-driven host gets a real button, not a link with a dead href: the
+-  // row opens an in-app modal, which is not a navigation and must not offer
+-  // "open in new tab".
+-  if (onOpen) {
+-    return (
+-      <button
+-        type="button"
+-        onClick={onOpen}
+-        className={`${ROW_CLASS} w-full cursor-pointer bg-transparent hover:bg-rowhover`}
+-        style={{ height: ROW_HEIGHT, paddingLeft: contentLeft }}
+-        title={`${label} in the diff view`}
+-      >
+-        {body}
+-      </button>
+-    )
+-  }
+-
++  // Stretch the diff link across the row. The adjacent branch button remains
++  // a separate focusable target and can jump without opening the diff.
++  const actionClass = 'shrink-0 cursor-pointer text-left after:absolute after:inset-0'
+   return (
+-    <a
+-      href={href ?? undefined}
+-      target="_blank"
+-      rel="noopener noreferrer"
+-      className={`${ROW_CLASS} hover:bg-rowhover`}
+-      style={{ height: ROW_HEIGHT, paddingLeft: contentLeft }}
+-      title={`${label} in a new tab`}
+-    >
+-      {body}
+-    </a>
++    <div className={`${ROW_CLASS} text-[12px] hover:bg-rowhover`} style={{ height: ROW_HEIGHT, paddingLeft: contentLeft }}>
++      {!onJumpToBase && (
++        <IconPencil size={MARKER_SIZE} className="absolute top-1/2 -translate-y-1/2 text-dim" style={markerStyle} aria-hidden />
++      )}
++      {onOpen ? (
++        <button type="button" className={actionClass} onClick={onOpen} title={`${label} in the diff view`}>{changeText}</button>
++      ) : (
++        <a href={href ?? undefined} className={actionClass} target="_blank" rel="noopener noreferrer" title={`${label} in a new tab`}>{changeText}</a>
++      )}
++      {working.head && onJumpToBase ? (
++        <button
++          type="button" onClick={onJumpToBase}
++          className="relative flex min-w-0 cursor-pointer items-center gap-0.5 text-accent hover:underline"
++          title={`Go to HEAD · ${working.head}`} aria-label={`Go to HEAD · ${baseLabel}`}
++        >
++          <span className="truncate">{baseLabel}</span><IconArrowDownRight size={12} aria-hidden />
++        </button>
++      ) : (
++        <span className="truncate text-dim" title={working.head ?? undefined}>{working.head ? baseLabel : 'before first commit'}</span>
++      )}
++      <span className="ml-auto"><FileLineStats additions={additions} deletions={deletions} /></span>
++    </div>
+   )
+ }
+diff --git a/src/lib/api.ts b/src/lib/api.ts
+index a0c6c3a..f7e4a14 100644
+--- a/src/lib/api.ts
++++ b/src/lib/api.ts
+@@ -1,3 +1,4 @@
++import { containerViewKey } from './containerView'
+ import {
+   MUTATION_REQUEST_HEADER,
+   MUTATION_REQUEST_HEADER_VALUE,
+@@ -9,9 +10,11 @@ import {
+   CommitLogSchema,
+   CompareSummarySchema,
+   FileDiffSchema,
++  FetchResultSchema,
+   MergePreviewSchema,
+   MergeResultSchema,
+   RepositoryListSchema,
++  RepositoryRevisionSchema,
+   WorkingTreeSchema,
+   type BranchList,
+   type CheckoutResult,
+@@ -44,6 +47,12 @@ export class ApiRequestError extends Error {
+ }
+ 
+ async function requestJson(path: string, init?: RequestInit): Promise<unknown> {
++  const view = containerViewKey()
++  if (view) {
++    const headers = new Headers(init?.headers)
++    headers.set('x-nmux-view', view)
++    init = { ...init, headers }
++  }
+   const response = await fetch(path, init)
+   if (!response.ok) {
+     let message = `request failed with status ${response.status}`
+@@ -77,11 +86,19 @@ export async function fetchRepositories(): Promise<RepositoryList> {
+   return RepositoryListSchema.parse(await requestJson('/api/git/repos'))
+ }
+ 
++export async function fetchRemote(repo: string) {
++  return FetchResultSchema.parse(await requestJson('/api/git/fetch', mutationInit({ repo })))
++}
++
+ export async function fetchCommitLog(
+   repositoryRelativePath: string,
+   limit = 1000,
++  branches: string[] = [],
++  showRemotes = true,
+ ): Promise<CommitLog> {
+   const query = new URLSearchParams({ repo: repositoryRelativePath, limit: String(limit) })
++  if (branches.length) query.set('branches', branches.join('\n'))
++  if (!showRemotes) query.set('remotes', 'hide')
+   return CommitLogSchema.parse(await requestJson(`/api/git/log?${query}`))
+ }
+ 
+@@ -115,8 +132,10 @@ export async function fetchCompareSummary(
+   repositoryRelativePath: string,
+   headBranch: string,
+   baseBranch = '',
++  mode: 'branches' | 'commits' = 'branches',
+ ): Promise<CompareSummary> {
+   const query = new URLSearchParams({ repo: repositoryRelativePath, head: headBranch })
++  if (mode === 'commits') query.set('mode', mode)
+   if (baseBranch) query.set('base', baseBranch)
+   return CompareSummarySchema.parse(await requestJson(`/api/git/compare?${query}`))
+ }
+@@ -126,12 +145,19 @@ export async function fetchCompareFileDiff(
+   headBranch: string,
+   filePath: string,
+   baseBranch = '',
++  mode: 'branches' | 'commits' = 'branches',
+ ): Promise<FileDiff> {
+   const query = new URLSearchParams({ repo: repositoryRelativePath, head: headBranch, path: filePath })
++  if (mode === 'commits') query.set('mode', mode)
+   if (baseBranch) query.set('base', baseBranch)
+   return FileDiffSchema.parse(await requestJson(`/api/git/compare/diff?${query}`))
+ }
+ 
++export async function fetchRepositoryRevision(repo: string, signal: AbortSignal) {
++  const query = new URLSearchParams({ repo })
++  return RepositoryRevisionSchema.parse(await requestJson(`/api/git/revision?${query}`, { signal, cache: 'no-store' }))
++}
++
+ export async function fetchWorkingTree(repositoryRelativePath: string): Promise<WorkingTree> {
+   const query = new URLSearchParams({ repo: repositoryRelativePath })
+   return WorkingTreeSchema.parse(await requestJson(`/api/git/working?${query}`))
+diff --git a/src/lib/diffRoutes.ts b/src/lib/diffRoutes.ts
+index f3b7eee..704e438 100644
+--- a/src/lib/diffRoutes.ts
++++ b/src/lib/diffRoutes.ts
+@@ -1,3 +1,5 @@
++import { withContainerView } from './containerView'
++
+ // The standalone diff tabs live at their own routes so a change can be opened in
+ // a new browser tab (cmd/ctrl/middle-click), the way VS Code's Git Graph opens a
+ // diff in its own editor tab. One descriptor for every diff-view URL (ADR-0026):
+@@ -20,13 +22,13 @@ export function fileDiffHref(
+   filePath: string,
+ ): string {
+   const query = new URLSearchParams({ repo: repositoryRelativePath, hash: commitHash, path: filePath })
+-  return `${FILE_DIFF_ROUTE}?${query}`
++  return withContainerView(`${FILE_DIFF_ROUTE}?${query}`)
+ }
+ 
+ /** The URL of the full-commit view — metadata, file list, and every file's diff. */
+ export function commitDiffHref(repositoryRelativePath: string, commitHash: string): string {
+   const query = new URLSearchParams({ repo: repositoryRelativePath, hash: commitHash })
+-  return `${COMMIT_DIFF_ROUTE}?${query}`
++  return withContainerView(`${COMMIT_DIFF_ROUTE}?${query}`)
+ }
+ 
+ /**
+@@ -41,7 +43,7 @@ export function compareHref(
+ ): string {
+   const query = new URLSearchParams({ repo: repositoryRelativePath, head: headBranch })
+   if (baseBranch) query.set('base', baseBranch)
+-  return `${COMPARE_ROUTE}?${query}`
++  return withContainerView(`${COMPARE_ROUTE}?${query}`)
+ }
+ 
+ export type FileDiffRouteParams = {
+@@ -98,7 +100,7 @@ export function parseCompareParams(search: string): CompareRouteParams | null {
+ /** The URL of the working-tree tab — every uncommitted change and its diff. */
+ export function workingHref(repositoryRelativePath: string): string {
+   const query = new URLSearchParams({ repo: repositoryRelativePath })
+-  return `${WORKING_ROUTE}?${query}`
++  return withContainerView(`${WORKING_ROUTE}?${query}`)
+ }
+ 
+ export type WorkingRouteParams = {
+diff --git a/src/lib/repositoryChanges.ts b/src/lib/repositoryChanges.ts
+index 2955ceb..4c08940 100644
+--- a/src/lib/repositoryChanges.ts
++++ b/src/lib/repositoryChanges.ts
+@@ -1,42 +1,74 @@
+-import { useEffect, useRef } from 'react'
++import { useEffect, useState } from 'react'
++import type { RepositoryRevision } from '../../shared/git.schema'
++import { fetchRepositoryRevision } from './api'
+ 
+-// "This repository changed on disk" as a signal between the app's own tabs. A
+-// checkout runs in the graph tab, but the working-tree view it changes may be
+-// open in another (the `/working` diff tab the graph's uncommitted-changes row
+-// opens), and that tab has no other way to learn its listing went stale. A
+-// BroadcastChannel reaches every same-origin tab and never the sender, so the
+-// tab that ran the action refetches on its own and the others follow.
+-//
+-// App-only (ADR-0032): it is about this app's tabs, not about rendering, so it
+-// stays out of the component barrel — a host decides for itself how its own
+-// views learn of a change.
++const CHANNEL = 'git-graph:repository-changes'
+ 
+-const CHANNEL_NAME = 'git-graph:repository-changes'
+-
+-type RepositoryChangeMessage = { repositoryRelativePath: string }
+-
+-const channelIsAvailable = () => typeof BroadcastChannel !== 'undefined'
+-
+-/** Tell the app's other tabs that a repository changed on disk. */
+-export function announceRepositoryChange(repositoryRelativePath: string): void {
+-  if (!channelIsAvailable()) return
+-  const channel = new BroadcastChannel(CHANNEL_NAME)
+-  channel.postMessage({ repositoryRelativePath } satisfies RepositoryChangeMessage)
+-  channel.close()
++export function announceRepositoryChange(repo: string): void {
++  window.dispatchEvent(new CustomEvent(CHANNEL, { detail: repo }))
++  if (typeof BroadcastChannel !== 'undefined') {
++    const channel = new BroadcastChannel(CHANNEL)
++    channel.postMessage({ repositoryRelativePath: repo })
++    channel.close()
++  }
+ }
+ 
+-/** Run `onChange` whenever another tab announces a change to this repository. */
+-export function useRepositoryChanges(repositoryRelativePath: string | null, onChange: () => void): void {
+-  // Held in a ref so a new callback identity does not reopen the channel.
+-  const onChangeRef = useRef(onChange)
+-  onChangeRef.current = onChange
+-
++// Read the baseline before loading the corresponding data, so a commit made
++// during the initial log request is picked up by the next poll.
++export function useRepositoryRevision(repo: string | null): RepositoryRevision | null {
++  const [snapshot, setSnapshot] = useState<(RepositoryRevision & { repo: string }) | null>(null)
+   useEffect(() => {
+-    if (repositoryRelativePath === null || !channelIsAvailable()) return
+-    const channel = new BroadcastChannel(CHANNEL_NAME)
+-    channel.onmessage = (event: MessageEvent<RepositoryChangeMessage>) => {
+-      if (event.data?.repositoryRelativePath === repositoryRelativePath) onChangeRef.current()
++    if (repo === null) return
++    const controller = new AbortController()
++    let timer: ReturnType<typeof setTimeout> | undefined
++    // On a slow volume, let the first log and diff request start while the
++    // baseline scan is still running. A later baseline reconciles those reads.
++    const initialTimeout = setTimeout(() => {
++      if (!document.hidden) setSnapshot(old => old?.repo === repo ? old : { repo, history: '', worktree: '' })
++    }, 500)
++    let running = false
++    let pending = false
++
++    async function check() {
++      clearTimeout(timer)
++      if (controller.signal.aborted || document.hidden || repo === null) return
++      if (running) { pending = true; return }
++      running = true
++      let delay = 4000
++      try {
++        const next = await fetchRepositoryRevision(repo, controller.signal)
++        if (!controller.signal.aborted) {
++          setSnapshot(old => old?.repo === repo && old.history === next.history && old.worktree === next.worktree
++            ? old : { repo, ...next })
++        }
++      } catch {
++        // The graph and its error/retry UI are still usable if the probe fails.
++        if (!controller.signal.aborted) {
++          setSnapshot(old => old?.repo === repo ? old : { repo, history: '', worktree: '' })
++        }
++        delay = 12000
++      } finally {
++        running = false
++        if (!controller.signal.aborted && !document.hidden) timer = setTimeout(check, pending ? 0 : delay)
++        pending = false
++      }
++    }
++    const channel = typeof BroadcastChannel === 'undefined' ? null : new BroadcastChannel(CHANNEL)
++    if (channel) channel.onmessage = event => { if (event.data?.repositoryRelativePath === repo) void check() }
++    const localChange = (event: Event) => { if ((event as CustomEvent).detail === repo) void check() }
++    document.addEventListener('visibilitychange', check)
++    window.addEventListener('focus', check)
++    window.addEventListener(CHANNEL, localChange)
++    void check()
++    return () => {
++      clearTimeout(initialTimeout)
++      controller.abort()
++      clearTimeout(timer)
++      channel?.close()
++      document.removeEventListener('visibilitychange', check)
++      window.removeEventListener('focus', check)
++      window.removeEventListener(CHANNEL, localChange)
+     }
+-    return () => channel.close()
+-  }, [repositoryRelativePath])
++  }, [repo])
++  return snapshot?.repo === repo ? snapshot : null
+ }
+diff --git a/src/theme.css b/src/theme.css
+index 269b889..c4961df 100644
+--- a/src/theme.css
++++ b/src/theme.css
+@@ -77,16 +77,18 @@
+    `static` option forces the whole block to emit regardless of detected usage,
+    so the lanes are always present. Do not fold these back into the block above. */
+ @theme static {
+-  --lane-0: #58a6ff;
+-  --lane-1: #7ee787;
+-  --lane-2: #e3b341;
+-  --lane-3: #ff7b72;
+-  --lane-4: #d2a8ff;
+-  --lane-5: #79c0ff;
+-  --lane-6: #56d364;
+-  --lane-7: #f0883e;
+-  --lane-8: #ff9bce;
+-  --lane-9: #a5d6ff;
++  --lane-0: #0085d9;
++  --lane-1: #d9008f;
++  --lane-2: #00d90a;
++  --lane-3: #d98500;
++  --lane-4: #a300d9;
++  --lane-5: #ff0000;
++  --lane-6: #00d9cc;
++  --lane-7: #e138e8;
++  --lane-8: #85d900;
++  --lane-9: #dc5b23;
++  --lane-10: #6f24d6;
++  --lane-11: #ffcc00;
+ }
+ 
+ /* Light palette — GitHub-light equivalents of the same tokens, retuned for
+@@ -115,6 +117,8 @@
+   --lane-7: #bc4c00;
+   --lane-8: #bf3989;
+   --lane-9: #218bff;
++  --lane-10: #632da8;
++  --lane-11: #967000;
+ }
+ 
+ /* The diff view's own font, brought back onto the token. `@git-diff-view/react`
+@@ -251,3 +255,198 @@ mark {
+   color: #953800;
+   border-color: #ffb77c;
+ }
++
++.commit-history, .commit-columns { container-type: inline-size; }
++.commit-history-row { box-shadow: inset 0 -1px color-mix(in srgb, var(--color-line) 18%, transparent); }
++.commit-history-row[data-head] {
++  background-image: linear-gradient(to right, color-mix(in srgb, var(--color-accent) 12%, transparent), transparent 75%);
++}
++.ref-label { display: inline-flex; align-items: center; gap: 4px; }
++.ref-pill { flex: none; border-radius: 4px; }
++.ref-pill[data-ref-match] { outline: 1px solid var(--color-match); outline-offset: -1px; }
++.commit-history .commit-ref-list {
++  max-width: 52%;
++  overflow-x: auto;
++  scrollbar-width: none;
++  padding-block: 2px;
++}
++.commit-history .ref-head-dot { width: 9px; height: 9px; }
++.commit-metadata {
++  display: grid;
++  grid-template-columns: 16ch 9rem 10ch;
++  align-items: center;
++  gap: 1.2em;
++  color: var(--color-dim);
++  font-size: 11.5px;
++}
++.commit-date, .commit-hash { font-family: var(--font-mono); }
++.commit-hash { text-align: right; }
++@container (max-width: 830px) {
++  .commit-metadata { grid-template-columns: 16ch 10ch; }
++  .commit-author { display: none; }
++}
++@container (max-width: 620px) {
++  .commit-metadata { grid-template-columns: 10ch; }
++  .commit-date { display: none; }
++}
++@container (max-width: 420px) {
++  .commit-metadata { display: none; }
++}
++
++.graph-resize {
++  position: absolute;
++  inset: 0 -3px 0 auto;
++  width: 9px;
++  cursor: col-resize;
++  touch-action: none;
++  user-select: none;
++}
++.graph-resize::after {
++  content: '';
++  position: absolute;
++  inset: 2px 4px;
++  background: var(--color-line);
++}
++.graph-resize:hover::after, .graph-resize:focus-visible::after { background: var(--color-accent); }
++.commit-history-row[data-merge] .commit-subject { color: var(--color-dim); }
++.commit-columns .commit-date, .commit-columns .commit-hash { font-family: inherit; }
++.commit-history .commit-metadata, .commit-columns .commit-metadata {
++  /* Share the same ch-based track sizes even though the labels use different fonts. */
++  font-family: var(--font-mono);
++}
++.commit-author { font-family: var(--font-sans); }
++.commit-ref-list .ref-pill {
++  background: var(--color-raised);
++  color: var(--color-fg);
++  border-color: var(--color-line);
++  border-radius: 3px;
++  font-family: var(--font-sans);
++  font-size: 11.5px;
++  line-height: 16px;
++  padding: 0 4px 0 0;
++}
++.commit-ref-list .ref-pill.ref-segmented, .commit-ref-list .ref-label.ref-segment { padding: 0; }
++.commit-ref-list .ref-pill .ref-label { gap: 4px; }
++.commit-ref-list .ref-label > svg {
++  background: var(--ref-lane);
++  color: var(--color-canvas);
++  padding: 2px;
++  width: 16px;
++  height: 16px;
++  border-radius: 2px 0 0 2px;
++  flex: none;
++}
++.commit-ref-list .ref-pill.ref-checked-out { border-color: var(--ref-lane); }
++.commit-ref-list .ref-segment-remote { margin-left: 4px; padding: 0 4px; }
++.commit-history .ref-pill.ref-checked-out {
++  background: color-mix(in srgb, var(--ref-lane) 12%, var(--color-raised));
++  border-color: color-mix(in srgb, var(--ref-lane) 35%, var(--color-line));
++  color: color-mix(in srgb, var(--ref-lane) 48%, var(--color-fg));
++  box-shadow: none;
++  font-weight: 600;
++}
++.commit-history .ref-checked-out .ref-label {
++  padding-left: 2px;
++  gap: 2px;
++}
++.commit-history .ref-checked-out .ref-label > svg {
++  background: transparent;
++  color: inherit;
++}
++.commit-history .ref-pill.ref-segmented .ref-segment { padding-block: 0; }
++
++/* The graph tab follows the editor's compact toolbar and table layout. */
++.gg-shell {
++  --graph-border: color-mix(in srgb, var(--color-fg) 18%, transparent);
++  --graph-menu: var(--color-raised);
++}
++:not([data-theme="light"]) > body .gg-shell {
++  --color-canvas: #101318;
++  --color-raised: #181b20;
++  --color-rowhover: #20242a;
++  --color-rowselected: #30353d;
++  --color-fg: #ededed;
++  --color-dim: #b2b4b7;
++}
++.history-toolbar {
++  position: relative; z-index: 30; display: grid; grid-template-columns: 0 minmax(0,1fr) auto;
++  align-items: center; gap: 10px; min-height: 40px; padding: 5px 12px;
++  border-bottom: 1px solid var(--graph-border); background: var(--color-canvas);
++}
++.history-repo { min-width: 0; }
++.history-repo select { max-width: min(22vw, 240px); }
++.history-filters, .history-actions, .history-find, .history-remotes {
++  display: flex; align-items: center; gap: 7px;
++}
++.history-filters { font-weight: 600; min-width: 0; justify-self: center; }
++.history-toolbar:has(.history-repo:not(:empty)) { grid-template-columns: auto minmax(0,1fr) auto; }
++.history-toolbar:has(.history-repo:not(:empty)) .history-filters { justify-self: center; }
++.history-toolbar button, .history-toolbar label { cursor: pointer; }
++.history-toolbar button:disabled { opacity: .45; cursor: default; }
++.history-filters input[type=checkbox] { accent-color: var(--color-accent); }
++.history-remotes { white-space: nowrap; }
++.branch-select {
++  display: flex; align-items: center; justify-content: space-between; gap: 10px;
++  --branch-width-limit: min(40vw, 512px); min-height: 26px; border: 1px solid var(--graph-border);
++  padding: 2px 7px; border-radius: 4px; background: var(--graph-menu); text-align: left; font-weight: normal;
++}
++.history-actions { justify-self: end; gap: 2px; }
++.history-actions button, .history-find button, .file-view-switch { display: grid; place-items: center; border-radius: 3px; width: 25px; height: 25px; color: var(--color-dim); }
++.history-actions svg, .history-find button svg { width: 16px; height: 16px; }
++.history-actions button:hover, .history-actions button[aria-expanded=true], .history-find button:hover, .file-view-switch:hover { background: var(--color-rowhover); color: var(--color-fg); }
++.history-popover { position: absolute; z-index: 3; border: 1px solid var(--graph-border); border-radius: 4px; background: var(--graph-menu); box-shadow: 0 4px 14px #0004; padding: 8px; font-size: 13px; font-weight: normal; }
++.branch-options { top: calc(100% + 3px); left: 0; width: min(350px, 75vw); }
++.history-popover input:not([type=checkbox]) { min-width: 0; border: 1px solid var(--graph-border); border-radius: 2px; padding: 2px 6px; background: var(--color-canvas); }
++.branch-options > input { width: 100%; }
++.branch-options-list { margin-top: 5px; max-height: min(45vh, 390px); overflow: auto; }
++.branch-options-list label { display: flex; align-items: center; gap: 6px; padding: 3px 6px; overflow-wrap: anywhere; }
++.branch-options-list label:hover { background: var(--color-rowhover); }
++.branch-options-list legend { color: var(--color-dim); font-size: 11px; padding: 6px 5px 2px; }
++.history-settings, .history-find { top: calc(100% + 1px); right: 6px; max-width: calc(100% - 12px); }
++.history-settings { display: grid; gap: 9px; justify-items: start; }
++.history-find input { max-width: 43vw; }
++.history-more { text-align: center; padding: 10px; color: var(--color-dim); }
++.history-more button { cursor: pointer; color: var(--color-accent); }
++@media (max-width: 780px) {
++  .history-toolbar, .history-toolbar:has(.history-repo:not(:empty)) { grid-template-columns: minmax(0,1fr) auto; gap: 3px; padding-inline: 5px; }
++  .history-repo { grid-column: 1 / -1; }
++  .history-repo:empty { display: none; }
++  .history-filters, .history-toolbar:has(.history-repo:not(:empty)) .history-filters { gap: 4px; justify-self: start; }
++  .branch-select { --branch-width-limit: clamp(85px, 27vw, 210px); }
++}
++@media (max-width: 450px) {
++  .history-toolbar { font-size: 11px; }
++  .branch-select { --branch-width-limit: 85px; }
++  .history-actions { gap: 0; }
++  .history-actions button { width: 21px; }
++  .history-remotes { white-space: normal; line-height: 1.1; }
++}
++.gg-shell .commit-columns { background: var(--color-canvas); }
++.gg-shell .commit-columns > div { min-height: 30px; text-align: center; border-bottom: 1px solid var(--graph-border); padding-right: 4px; font-weight: 600; color: var(--color-fg); }
++.gg-shell .commit-columns .commit-metadata > span { text-align: center; border-left: 1px solid var(--graph-border); }
++.gg-shell .commit-history-row { padding-right: 4px; box-shadow: none; gap: 5px; }
++.gg-shell .commit-history-row[data-head] { background-image: none; }
++.gg-shell .commit-history:not(:has([data-worktree-base])) .commit-history-row[data-head] { font-weight: 600; }
++.gg-shell .commit-history-row[data-find-current] { box-shadow: inset 0 0 0 1px var(--color-match); }
++.gg-shell .commit-history .commit-metadata, .gg-shell .commit-columns .commit-metadata {
++  font-family: var(--font-sans); font-size: 12px; color: var(--color-fg); gap: 0;
++}
++.gg-shell .commit-metadata > * { padding-inline: 5px; }
++.gg-shell .commit-date, .gg-shell .commit-hash { font-family: inherit; }
++.gg-shell .commit-ref-list .ref-pill { border-color: var(--graph-border); font-size: 12px; line-height: 17px; }
++.gg-shell .commit-ref-list .ref-label > svg { width: 17px; height: 17px; }
++.gg-shell .commit-ref-list .ref-checked-out .ref-label > svg { background: var(--ref-lane); color: var(--color-canvas); }
++.gg-shell .commit-history .ref-pill.ref-checked-out { background: var(--color-raised); color: var(--color-fg); }
++.gg-shell .commit-history .ref-checked-out .ref-label { padding-left: 0; gap: 4px; }
++.gg-shell .commit-history-row[data-merge] .commit-subject { color: inherit; }
++[data-layout="inline"][aria-label="Commit details"] { container-type: inline-size; }
++.detail-description, .detail-files { min-width: 0; }
++.changed-file-tree { list-style: none; }
++.changed-file-tree ul { padding-left: 15px; border-left: 1px solid var(--graph-border, var(--color-line)); margin-left: 5px; }
++.changed-file-tree summary { display: list-item; cursor: pointer; padding: 2px 3px; color: var(--color-dim); }
++.changed-file-tree summary svg { display: inline; vertical-align: -2px; }
++@container (min-width: 680px) {
++  [data-layout="inline"] .detail-columns { display: grid; grid-template-columns: minmax(230px, 46%) minmax(0, 1fr); gap: 14px; }
++  [data-layout="inline"] .detail-files { border-left: 1px solid var(--color-line); padding: 0 20px 0 12px; }
++  [data-layout="inline"] .detail-files h3 { border-top: 0; padding-top: 0; margin-top: 0; }
++}
+diff --git a/server/services/container.test.ts b/server/services/container.test.ts
+new file mode 100644
+index 0000000..7c9162d
+--- /dev/null
++++ b/server/services/container.test.ts
+@@ -0,0 +1,139 @@
++import assert from 'node:assert/strict'
++import { execFileSync } from 'node:child_process'
++import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
++import { test } from 'node:test'
++import { ContainerWorktree } from './container'
++import { createGitService } from './git'
++import { fileDiffHref, commitDiffHref, workingHref, compareHref } from '../../src/lib/diffRoutes'
++import { containerViewKey } from '../../src/lib/containerView'
++
++test('container URLs retain the view key in graph requests and all detail tabs', () => {
++  const token = 'e'.repeat(48)
++  const target = new ContainerWorktree('a'.repeat(64), '/app', token)
++  const base = 'http://localhost:3212'
++  const original = Object.getOwnPropertyDescriptor(globalThis, 'location')
++  try {
++    Object.defineProperty(globalThis, 'location', { configurable: true, value: new URL(base + '/?view=' + token) })
++    assert.equal(target.permits(new Request(base + '/api/git/repos', { headers: { 'x-nmux-view': containerViewKey()! } })), true)
++    for (const href of [fileDiffHref('', 'cafe', 'space #.txt'),
++      commitDiffHref('', 'cafe'), workingHref(''), compareHref('', 'next', 'main')]) {
++      assert.equal(new URL(href, base).searchParams.get('view'), token)
++      assert.equal(target.permits(new Request(new URL(href, base))), true)
++    }
++    assert(!target.permits(new Request(base + '/api/git/repos')))
++    assert(!target.permits(new Request(base + '/api/status?view=' + 'f'.repeat(48))))
++    assert(target.permits(new Request(base + '/assets/index-X.js')))
++    assert(!target.permits(new Request(base + '/assets/index-X.js', {method: 'POST'})))
++  } finally {
++    if (original) Object.defineProperty(globalThis, 'location', original)
++    else Reflect.deleteProperty(globalThis, 'location')
++  }
++})
++
++test('full gg uses the selected guest for history, branches, diffs, revision and reload fetch', async () => {
++  const temp = mkdtempSync(join(tmpdir(), 'gg-guests-'))
++  const publisher = join(temp, 'publisher')
++  const first = 'a'.repeat(64), second = 'b'.repeat(64)
++  const guest = join(temp, first), other = join(temp, second)
++  // Both guests report the same absolute path, which also exists as a separate host repository.
++  const root = join(temp, 'host repo')
++  const git = (dir: string, ...args: string[]) => execFileSync('git', ['-C', dir, '-c', 'user.name=gg',
++    '-c', 'user.email=gg@example.invalid', '-c', 'commit.gpgSign=false', '-c', 'tag.gpgSign=false', ...args],
++    { encoding: 'utf8' }).trim()
++  const secondRoot = "/projects with spaces/host repo"
++  const registry = join(temp, "repositories.json")
++  const service = (id: string, file?: string) => {
++    class TestContainer extends ContainerWorktree {
++      override command(...args: Parameters<ContainerWorktree['command']>) {
++        const [executable, ...argv] = super.command(...args)
++        assert.equal(executable, 'docker')
++        return [join(temp, 'docker'), ...argv]
++      }
++    }
++    const container = new TestContainer(id, root, 'e'.repeat(48), file)
++    return createGitService({ container, repositories: container.repositories() })
++  }
++  try {
++    for (const dir of [root, other, publisher]) {
++      mkdirSync(dir)
++      git(dir, 'init', '-q', '-b', 'main')
++      writeFileSync(join(dir, 'readme'), 'initial\n')
++      git(dir, 'add', '.')
++      git(dir, 'commit', '-qm', dir === root ? 'host only' : dir === other ? 'other guest' : 'guest only')
++    }
++    git(temp, 'clone', '-q', publisher, guest)
++    const history = Array.from({ length: 280 }, (_, index) => [
++      'commit refs/heads/archive', 'committer gg <gg@example.invalid> ' + (1600000000 + index) + ' +0000',
++      'data 7', 'archive', '',
++    ].join('\n')).join('\n')
++    execFileSync('git', ['-C', guest, 'fast-import', '--quiet'], { input: history + '\ndone\n' })
++    git(guest, 'tag', 'old-release', 'archive~279')
++    git(guest, 'tag', 'guest-tag')
++    git(guest, 'branch', 'feature')
++    const base = git(guest, 'rev-parse', 'HEAD')
++    writeFileSync(join(publisher, 'readme'), 'upstream\n')
++    git(publisher, 'commit', '-qam', 'fetched commit')
++    git(publisher, 'tag', 'new-release')
++    writeFileSync(join(guest, 'dirty file'), 'one\n')
++    writeFileSync(join(temp, 'docker'), `#!/usr/bin/env python3
++import os, sys
++args = sys.argv[1:]
++assert args.pop(0) == 'exec'
++if args[0] == '-i': args.pop(0)
++assert args.pop(0) == '-w'
++directory = args.pop(0)
++assert directory in [${JSON.stringify(root)}, ${JSON.stringify(secondRoot)}]
++while args[0] == '-e':
++    args.pop(0)
++    name, value = args.pop(0).split('=', 1)
++    os.environ[name] = value
++id = args.pop(0)
++assert id in ['a'*64, 'b'*64]
++os.chdir(os.path.join(os.path.dirname(__file__), id) if directory == ${JSON.stringify(root)} else ${JSON.stringify(publisher)})
++os.execvp(args[0], args)
++`, { mode: 0o700 })
++    const graph = service(first)
++    assert.deepEqual((await graph.listRepositories()).repositories, [{ name: 'host repo', relativePath: '' }])
++    const log = await graph.readCommitLog('', { limit: 1000 })
++    assert(log.ok && log.log.commits.length === 281)
++    assert(log.log.commits.some(c => c.subject === 'guest only' && c.refs.includes('tag: guest-tag')))
++    assert(log.log.commits.slice(250).some(c => c.refs.includes('tag: old-release')))
++    const branches = await graph.readBranches('')
++    assert(branches.ok && JSON.stringify(branches.branches).includes('feature'))
++    const commit = await graph.readCommitDetail('', base)
++    assert(commit.ok && JSON.stringify(commit.detail).includes('readme'))
++    const diff = await graph.readWorkingFileDiff('', 'dirty file')
++    assert(diff.ok && diff.diff.newSource === 'one\n')
++    const revision = await graph.readRevision('')
++    writeFileSync(join(guest, 'dirty file'), 'two\n')
++    assert.notEqual((await graph.readRevision(''))?.worktree, revision?.worktree)
++    assert.equal(await graph.fetchRemote('../outside'), false)
++    assert.equal(await graph.fetchRemote(''), true)
++    const reloaded = await graph.readCommitLog('', { limit: 1000 })
++    assert(reloaded.ok && reloaded.log.commits.some(c => c.refs.includes('tag: new-release')))
++    assert.equal(git(guest, 'rev-parse', 'HEAD'), base)
++    const otherLog = await service(second).readCommitLog('', { limit: 1000 })
++    assert(otherLog.ok && otherLog.log.commits[0].subject === 'other guest')
++    writeFileSync(registry, JSON.stringify([root]))
++    const remembered = service(first, registry)
++    assert.deepEqual((await remembered.listRepositories()).repositories, [{ name: 'host repo', relativePath: '' }])
++    writeFileSync(registry, JSON.stringify([root, secondRoot, root]))
++    assert.deepEqual((await remembered.listRepositories()).repositories, [
++      { name: root, relativePath: '' }, { name: secondRoot, relativePath: secondRoot },
++    ])
++    const chosen = await remembered.readCommitLog(secondRoot, { limit: 1 })
++    assert(chosen.ok && chosen.log.commits[0].subject === 'fetched commit')
++    writeFileSync(join(publisher, 'dirty file'), 'second worktree\n')
++    const chosenDiff = await remembered.readWorkingFileDiff(secondRoot, 'dirty file')
++    assert(chosenDiff.ok && chosenDiff.diff.newSource === 'second worktree\n')
++    assert.deepEqual(await remembered.readRevision(''), await graph.readRevision(''))
++    assert.equal(await remembered.readRevision('/unvisited'), null)
++    assert.equal(await service(second).readRevision(secondRoot), null)
++    assert.equal(git(other, 'tag'), '')
++    assert.equal(git(root, 'tag'), '')
++  } finally {
++    rmSync(temp, { recursive: true, force: true })
++  }
++})
+diff --git a/server/services/container.ts b/server/services/container.ts
+new file mode 100644
+index 0000000..a1ebda3
+--- /dev/null
++++ b/server/services/container.ts
+@@ -0,0 +1,114 @@
++import { timingSafeEqual } from 'node:crypto'
++import { readFile } from 'node:fs/promises'
++import { basename, isAbsolute } from 'node:path'
++import type { RepositorySet } from './repository-set'
++
++/** The root is resolved by git inside this exact container before the launcher starts gg. */
++export class ContainerWorktree {
++  constructor(readonly id: string, readonly root: string, private readonly view: string,
++              readonly repositoriesFile?: string, readonly helper = process.env.GIT_GRAPH_GUEST_EXECUTABLE) {
++    if (!/^[0-9a-f]{64}$/.test(id) || !isAbsolute(root) || !/^[0-9a-f]{48}$/.test(view)) {
++      throw new Error('Invalid nmux container worktree or view token')
++    }
++  }
++
++  repositories(): RepositorySet {
++    const root = this.root
++    const file = this.repositoriesFile
++    return {
++      description: root,
++      async list() {
++        const saved: unknown = file ? JSON.parse(await readFile(file, 'utf8')) : []
++        if (!Array.isArray(saved) || !saved.every(path => typeof path === 'string' && isAbsolute(path))) {
++          throw new Error('Invalid container repository list')
++        }
++        const paths = [...new Set<string>([root, ...saved])]
++        const names = new Set<string>(), duplicates = new Set<string>()
++        for (const path of paths) {
++          const name = basename(path) || '/'
++          if (names.has(name)) duplicates.add(name)
++          names.add(name)
++        }
++        return { rootPath: root, repositories: paths.map(absolutePath => {
++          const name = basename(absolutePath) || '/'
++          return { absolutePath, name: duplicates.has(name) ? absolutePath : name,
++            relativePath: absolutePath === root ? '' : absolutePath }
++        }) }
++      },
++    }
++  }
++
++  permits(request: Request): boolean {
++    const url = new URL(request.url)
++    if ((request.method === 'GET' || request.method === 'HEAD')
++        && /^(?:\/assets\/[a-zA-Z0-9_.-]+|\/favicon\.svg)$/.test(url.pathname)) return true
++    const token = request.headers.get('x-nmux-view') ?? url.searchParams.get('view') ?? ''
++    return /^[0-9a-f]{48}$/.test(token) && timingSafeEqual(Buffer.from(token), Buffer.from(this.view))
++  }
++
++  command(directory: string, argv: string[], acceptsInput = false): string[] {
++    return ['docker', 'exec', ...(acceptsInput ? ['-i'] : []), '-w', directory,
++      '-e', 'LC_ALL=C', '-e', 'GIT_TERMINAL_PROMPT=0', '-e', 'GIT_ASKPASS=false', '-e', 'SSH_ASKPASS=false',
++      this.id, ...argv]
++  }
++
++  // A host-side timeout alone only disconnects the Docker client from the guest process.
++  fetchCommand(directory: string, argv: string[]): string[] {
++    if (this.helper) return this.command(directory, [this.helper, '--timed', ...argv])
++    return this.command(directory, ['python3', '-I', '-c',
++      'import subprocess, sys; sys.exit(subprocess.run(sys.argv[1:], timeout=40).returncode)', ...argv])
++  }
++
++  async dirtyFileStamps(directory: string, paths: string[]) {
++    if (this.helper) {
++      const result = await collectCommand(this.command(directory, [this.helper, '--stamps'], true), paths.join('\0') + '\0')
++      if (result.exitCode !== 0) throw new Error(result.stderr || 'Cannot read container working tree')
++      return JSON.parse(result.stdout) as (string[] | null)[]
++    }
++    const result = await collectCommand(this.command(directory, ['python3', '-I', '-c', `
++import json, os, sys
++stamps = []
++for path in json.load(sys.stdin):
++    try:
++        s = os.lstat(path)
++        stamps.append([str(s.st_ino), str(s.st_size), str(s.st_mtime_ns), str(s.st_ctime_ns)])
++    except (FileNotFoundError, NotADirectoryError):
++        stamps.append(None)
++json.dump(stamps, sys.stdout)
++`], true), JSON.stringify(paths))
++    if (result.exitCode !== 0) throw new Error(result.stderr.trim() || 'Cannot read container working tree')
++    return JSON.parse(result.stdout) as (string[] | null)[]
++  }
++
++  async fileContents(directory: string, path: string, limit: number): Promise<string | null> {
++    if (this.helper) {
++      const result = await collectCommand(this.command(directory, [this.helper, '--contents', path, String(limit + 1)]))
++      return result.exitCode === 0 ? result.stdout : null
++    }
++    // Read symlinks as Git stores them, and avoid reading a device or FIFO as a diff.
++    const result = await collectCommand(this.command(directory, ['python3', '-I', '-c', `
++import os, stat, sys
++path = sys.argv[1]
++mode = os.lstat(path).st_mode
++if stat.S_ISLNK(mode):
++    sys.stdout.buffer.write(os.fsencode(os.readlink(path)))
++elif stat.S_ISREG(mode):
++    with open(path, 'rb') as f:
++        sys.stdout.buffer.write(f.read(int(sys.argv[2]) + 1))
++else:
++    sys.exit(1)
++`, path, String(limit)]))
++    return result.exitCode === 0 ? result.stdout : null
++  }
++}
++
++export async function collectCommand(command: string[], input?: string) {
++  const child = Bun.spawn(command, {
++    stdin: input === undefined ? 'ignore' : new TextEncoder().encode(input),
++    stdout: 'pipe', stderr: 'pipe',
++  })
++  const [stdout, stderr, exitCode] = await Promise.all([
++    new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
++  ])
++  return { stdout, stderr, exitCode }
++}
+diff --git a/src/App.test.tsx b/src/App.test.tsx
+new file mode 100644
+index 0000000..6d76b24
+--- /dev/null
++++ b/src/App.test.tsx
+@@ -0,0 +1,47 @@
++import { afterEach, beforeEach, expect, mock, spyOn, test } from 'bun:test'
++import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
++import { App } from './App'
++import * as api from './lib/api'
++
++// A WebKit reload can replay the last document request. Changing history.state
++// alone cannot pin the graph to a newly selected repository.
++const browser = window as unknown as { happyDOM: { setURL(url: string): void } }
++const originalURL = location.href
++const child = '/other/sub project+日本語'
++
++beforeEach(() => {
++  spyOn(api, 'fetchRepositories').mockResolvedValue({
++    rootPath: '/projects',
++    repositories: [{ name: 'root', relativePath: '' }, { name: child, relativePath: child }],
++  })
++})
++afterEach(() => {
++  cleanup()
++  mock.restore()
++  browser.happyDOM.setURL(originalURL)
++})
++
++test('opening a repository commits its URL before the next reload, including the empty root ID', async () => {
++  browser.happyDOM.setURL('http://localhost/?repo=gone&view=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&layout=compact#graph')
++  const navigate = spyOn(window.location, 'replace').mockImplementation(() => {})
++  const fetchRemote = spyOn(api, 'fetchRemote').mockResolvedValue({ ok: true })
++  const log = spyOn(api, 'fetchCommitLog')
++  render(<App />)
++  await screen.findByText(/Repository “gone” is unavailable/)
++  expect(fetchRemote).not.toHaveBeenCalled()
++  expect(log).not.toHaveBeenCalled()
++  const picker = screen.getByRole('combobox', { name: /repository/i })
++  for (const id of [child, '']) {
++    fireEvent.change(picker, { target: { value: id } })
++    const expected = new URL(location.href)
++    expected.searchParams.set('repo', id)
++    expect(navigate).toHaveBeenLastCalledWith(expected.href)
++  }
++})
++
++test('an initial unqualified graph URL is replaced with a reloadable document URL', async () => {
++  browser.happyDOM.setURL('http://localhost/?layout=compact')
++  const navigate = spyOn(window.location, 'replace').mockImplementation(() => {})
++  render(<App />)
++  await waitFor(() => expect(navigate).toHaveBeenCalledWith('http://localhost/?layout=compact&repo='))
++})
+diff --git a/src/components/ChangedFileTree.tsx b/src/components/ChangedFileTree.tsx
+new file mode 100644
+index 0000000..f2a7ea7
+--- /dev/null
++++ b/src/components/ChangedFileTree.tsx
+@@ -0,0 +1,45 @@
++import { useMemo, type ReactNode } from 'react'
++import { IconFolder } from '@tabler/icons-react'
++import type { CommitFileChange } from '../../shared/git.schema'
++
++type Folder = { name: string; folders: Map<string, Folder>; files: CommitFileChange[] }
++const folder = (name: string): Folder => ({ name, folders: new Map(), files: [] })
++type RenderFile = (file: CommitFileChange, label: string) => ReactNode
++
++function foldersFor(files: CommitFileChange[]): Folder {
++  const root = folder('')
++  for (const file of files) {
++    let parent = root
++    for (const name of file.path.split('/').slice(0, -1)) {
++      let child = parent.folders.get(name)
++      if (!child) { child = folder(name); parent.folders.set(name, child) }
++      parent = child
++    }
++    parent.files.push(file)
++  }
++  return root
++}
++
++function Contents({ node, renderFile }: { node: Folder; renderFile: RenderFile }) {
++  return <ul className="changed-file-tree">
++    {[...node.folders.values()].sort((a, b) => a.name.localeCompare(b.name)).map(child => {
++      let label = child.name
++      let leaf = child
++      while (!leaf.files.length && leaf.folders.size === 1) {
++        leaf = [...leaf.folders.values()][0]!
++        label += '/' + leaf.name
++      }
++      return <li key={child.name}><details open>
++        <summary><IconFolder size={14} aria-hidden /> {label}</summary>
++        <Contents node={leaf} renderFile={renderFile} />
++      </details></li>
++    })}
++    {node.files.map(file => renderFile(file, file.path.slice(file.path.lastIndexOf('/') + 1)))}
++  </ul>
++}
++
++export function ChangedFileTree({ files, tree, renderFile }: { files: CommitFileChange[]; tree: boolean; renderFile: RenderFile }) {
++  const root = useMemo(() => tree ? foldersFor(files) : null, [files, tree])
++  if (!root) return <ul>{files.map(file => renderFile(file, file.path))}</ul>
++  return <Contents node={root} renderFile={renderFile} />
++}
+diff --git a/src/components/CommitColumns.tsx b/src/components/CommitColumns.tsx
+new file mode 100644
+index 0000000..c8d5690
+--- /dev/null
++++ b/src/components/CommitColumns.tsx
+@@ -0,0 +1,49 @@
++type Props = {
++  width: number
++  maximum: number
++  onChange: (width: number | null) => void
++}
++
++export function CommitColumns({ width, maximum, onChange }: Props) {
++  const resize = (next: number) => onChange(Math.max(40, Math.min(maximum, Math.round(next))))
++  return (
++    <div className="commit-columns sticky top-0 z-20 bg-raised">
++      <div className="flex items-center border-b border-line pr-4 text-xs text-dim">
++        <div className="relative shrink-0 py-1 pl-2" style={{ width }}>
++          Graph
++          <span role="separator" tabIndex={0} aria-orientation="vertical"
++            aria-label="Graph column width" aria-valuemin={40} aria-valuemax={maximum} aria-valuenow={width}
++            title="Drag to resize the graph. Double-click to reset."
++            className="graph-resize"
++            onPointerDown={event => {
++              if (event.button !== 0) return
++              event.preventDefault()
++              event.currentTarget.focus()
++              event.currentTarget.setPointerCapture(event.pointerId)
++            }}
++            onPointerMove={event => {
++              if (!event.currentTarget.hasPointerCapture(event.pointerId)) return
++              resize(event.clientX - event.currentTarget.parentElement!.getBoundingClientRect().left)
++            }}
++            onPointerUp={event => {
++              if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId)
++            }}
++            onDoubleClick={() => onChange(null)}
++            onKeyDown={event => {
++              if (event.key === 'Home') onChange(null)
++              else if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') resize(width + (event.key === 'ArrowRight' ? 8 : -8))
++              else return
++              event.preventDefault()
++            }}
++          />
++        </div>
++        <span className="min-w-0 flex-1">Description</span>
++        <span className="commit-metadata">
++          <span className="commit-date">Date</span>
++          <span className="commit-author">Author</span>
++          <span className="commit-hash">Commit</span>
++        </span>
++      </div>
++    </div>
++  )
++}
+diff --git a/src/components/CommitComparison.tsx b/src/components/CommitComparison.tsx
+new file mode 100644
+index 0000000..41bce2b
+--- /dev/null
++++ b/src/components/CommitComparison.tsx
+@@ -0,0 +1,28 @@
++import { useCallback, useEffect, useState } from 'react'
++import { IconGitCompare, IconX } from '@tabler/icons-react'
++import type { CommitFileChange, CompareSummary } from '../../shared/git.schema'
++import { fetchCompareFileDiff, fetchCompareSummary } from '../lib/api'
++import { MultiFileDiffView } from './MultiFileDiffView'
++
++type Props = { repo: string; base: string; head: string; theme: 'light' | 'dark'; sidebar: boolean; onClose: () => void }
++
++export function CommitComparison({ repo, base, head, theme, sidebar, onClose }: Props) {
++  const [summary, setSummary] = useState<CompareSummary | null>(null)
++  const [error, setError] = useState('')
++  useEffect(() => {
++    let active = true
++    fetchCompareSummary(repo, head, base, 'commits').then(result => {
++      if (active) setSummary(result)
++    }).catch((err: Error) => { if (active) setError(err.message) })
++    return () => { active = false }
++  }, [repo, head, base])
++  const loadFile = useCallback((file: CommitFileChange) => fetchCompareFileDiff(repo, head, file.path, base, 'commits'), [repo, head, base])
++  return <section aria-label="Commit comparison" className={`overflow-auto border border-line bg-raised p-3 ${sidebar ? 'w-[40rem] max-w-[55%]' : 'max-h-[65vh]'}`}>
++    <header className="mb-2 flex items-center gap-2 font-semibold"><IconGitCompare size={16} /> Compare commits
++      <span title={base}>{base.slice(0, 8)}</span> → <span title={head}>{head.slice(0, 8)}</span>
++      <button type="button" aria-label="Close comparison" className="ml-auto cursor-pointer" onClick={onClose}><IconX size={16} /></button>
++    </header>
++    {error ? <p role="alert">{error}</p> : summary ? <MultiFileDiffView files={summary.files} filesTruncated={summary.filesTruncated}
++      loadFileDiff={loadFile} diffViewTheme={theme} emptyMessage="These commits have identical files." /> : <p role="status">Loading comparison…</p>}
++  </section>
++}
+diff --git a/src/components/HistoryToolbar.tsx b/src/components/HistoryToolbar.tsx
+new file mode 100644
+index 0000000..67c1c62
+--- /dev/null
++++ b/src/components/HistoryToolbar.tsx
+@@ -0,0 +1,123 @@
++import { useEffect, useRef, useState, type ReactNode } from 'react'
++import { IconChevronDown, IconChevronUp, IconCloudDownload, IconRefresh, IconSearch, IconSettings, IconX } from '@tabler/icons-react'
++import type { BranchList } from '../../shared/git.schema'
++
++type Props = {
++  branches: BranchList | null
++  selected: string[]
++  showRemotes: boolean
++  onFilter: (selected: string[], showRemotes: boolean) => void
++  repoPicker: ReactNode
++  settings: ReactNode
++  query: string
++  onQuery: (value: string) => void
++  match: number
++  matchCount: number | null
++  onMoveMatch: (direction: number) => void
++  onFetch: () => void
++  fetching: boolean
++  available: boolean
++}
++
++export function HistoryToolbar(props: Props) {
++  const [open, setOpen] = useState<'branches' | 'settings' | 'find' | null>(null)
++  const [nameFilter, setNameFilter] = useState('')
++  const header = useRef<HTMLElement>(null)
++  const find = useRef<HTMLInputElement>(null)
++  const branchSearch = useRef<HTMLInputElement>(null)
++  const trigger = useRef<HTMLButtonElement | null>(null)
++  const { onQuery } = props
++
++  useEffect(() => {
++    if (open === 'find') find.current?.focus()
++    if (open === 'branches') branchSearch.current?.focus()
++    function keydown(event: KeyboardEvent) {
++      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f') {
++        event.preventDefault()
++        setOpen('find')
++        find.current?.focus()
++        find.current?.select()
++      } else if (event.key === 'Escape' && open) {
++        event.preventDefault()
++        event.stopImmediatePropagation()
++        if (open === 'find') onQuery('')
++        setOpen(null)
++        trigger.current?.focus()
++      }
++    }
++    function outside(event: PointerEvent) {
++      if (open !== 'find' && !header.current?.contains(event.target as Node)) setOpen(null)
++    }
++    window.addEventListener('keydown', keydown, true)
++    document.addEventListener('pointerdown', outside)
++    return () => {
++      window.removeEventListener('keydown', keydown, true)
++      document.removeEventListener('pointerdown', outside)
++    }
++  }, [open, onQuery])
++
++  const groups = [
++    { label: 'Local branches', prefix: 'refs/heads/', names: props.branches?.branches.map(branch => branch.name) ?? [] },
++    { label: 'Remote branches', prefix: 'refs/remotes/', names: props.showRemotes ? props.branches?.remoteBranches ?? [] : [] },
++  ]
++  const longestName = groups.reduce((length, group) => group.names.reduce((max, name) => Math.max(max, name.length), length), 0)
++  const summary = props.selected.map(name => name.replace(/^refs\/(?:heads|remotes)\//, '')).join(', ') || 'Show All'
++  function toggle(panel: typeof open, button: HTMLButtonElement) {
++    if (open === 'find') onQuery('')
++    trigger.current = button
++    setOpen(open === panel ? null : panel)
++    setNameFilter('')
++  }
++  return (
++    <header className="history-toolbar" ref={header}>
++      <div className="history-repo">{props.repoPicker}</div>
++      <div className="history-filters">
++        <span>Branches:</span>
++        <div className="relative min-w-0">
++          <button type="button" className="branch-select" style={{ width: `min(var(--branch-width-limit), ${Math.max(17, longestName + 4)}ch)` }} aria-label={`Branches: ${summary}`} aria-expanded={open === 'branches'}
++            onClick={event => toggle('branches', event.currentTarget)}>
++            <span className="truncate">{summary}</span><IconChevronDown size={13} />
++          </button>
++          {open === 'branches' && (
++            <div className="history-popover branch-options" role="group" aria-label="Filter branches">
++              <input ref={branchSearch} aria-label="Find branch" placeholder="Find branch…" value={nameFilter} onChange={e => setNameFilter(e.target.value)} />
++              <div className="branch-options-list">
++                <label><input type="checkbox" checked={!props.selected.length} onChange={() => props.onFilter([], props.showRemotes)} />Show All</label>
++                {groups.map(group => {
++                  const names = group.names.filter(name => name.toLowerCase().includes(nameFilter.toLowerCase()))
++                  return names.length > 0 && <fieldset key={group.prefix}><legend>{group.label}</legend>
++                    {names.map(name => {
++                      const ref = group.prefix + name
++                      const checked = props.selected.includes(ref)
++                      return <label key={ref}><input type="checkbox" checked={checked} onChange={() => props.onFilter(
++                        checked ? props.selected.filter(value => value !== ref) : [...props.selected, ref], props.showRemotes
++                      )} />{name}</label>
++                    })}
++                  </fieldset>
++                })}
++              </div>
++            </div>
++          )}
++        </div>
++        <label className="history-remotes"><input type="checkbox" checked={props.showRemotes} onChange={e => props.onFilter(
++          e.target.checked ? props.selected : props.selected.filter(ref => !ref.startsWith('refs/remotes/')), e.target.checked
++        )} /> Show Remote Branches</label>
++      </div>
++      <div className="history-actions">
++        <button type="button" title="Find (⌘F)" aria-label="Find in history" aria-expanded={open === 'find'} onClick={e => toggle('find', e.currentTarget)}><IconSearch /></button>
++        <button type="button" title="Graph settings" aria-label="Graph settings" aria-expanded={open === 'settings'} onClick={e => toggle('settings', e.currentTarget)}><IconSettings /></button>
++        <button type="button" title="Fetch from remotes" aria-label="Fetch from remotes" disabled={!props.available || props.fetching} onClick={props.onFetch}><IconCloudDownload /></button>
++        <button type="button" title="Reload and fetch" aria-label="Reload and fetch" disabled={!props.available || props.fetching} onClick={() => window.location.reload()}><IconRefresh /></button>
++      </div>
++      {open === 'settings' && <div className="history-popover history-settings">{props.settings}</div>}
++      {open === 'find' && <div className="history-popover history-find">
++        <input aria-label="Find in history" ref={find} placeholder="Find in history" value={props.query} onChange={e => onQuery(e.target.value)}
++          onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); props.onMoveMatch(e.shiftKey ? -1 : 1) } }} />
++        {props.query && <span aria-live="polite">{props.matchCount ? `${props.match + 1}/${props.matchCount}` : '0/0'}</span>}
++        <button type="button" aria-label="Previous match" disabled={!props.matchCount} onClick={() => props.onMoveMatch(-1)}><IconChevronUp /></button>
++        <button type="button" aria-label="Next match" disabled={!props.matchCount} onClick={() => props.onMoveMatch(1)}><IconChevronDown /></button>
++        <button type="button" aria-label="Close find" onClick={() => { onQuery(''); setOpen(null) }}><IconX /></button>
++      </div>}
++    </header>
++  )
++}
+diff --git a/src/lib/commitDate.ts b/src/lib/commitDate.ts
+new file mode 100644
+index 0000000..bc31c2f
+--- /dev/null
++++ b/src/lib/commitDate.ts
+@@ -0,0 +1,9 @@
++const dateAndTime = new Intl.DateTimeFormat('en-GB', {
++  year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
++})
++
++export function formatCommitDate(value: string): string {
++  if (!value.includes('T')) return value
++  const date = new Date(value)
++  return Number.isNaN(date.getTime()) ? value : dateAndTime.format(date).replace(',', '')
++}
+diff --git a/src/lib/containerView.ts b/src/lib/containerView.ts
+new file mode 100644
+index 0000000..074ced3
+--- /dev/null
++++ b/src/lib/containerView.ts
+@@ -0,0 +1,10 @@
++export function containerViewKey(): string | null {
++  const value = new URLSearchParams(globalThis.location?.search).get('view')
++  return value && /^[0-9a-f]{48}$/.test(value) ? value : null
++}
++
++/** The standalone diff page opens as a new document and needs its own view key. */
++export function withContainerView(path: string): string {
++  const view = containerViewKey()
++  return view ? path + (path.includes('?') ? '&' : '?') + 'view=' + view : path
++}
+diff --git a/src/lib/graphGeometry.ts b/src/lib/graphGeometry.ts
+new file mode 100644
+index 0000000..cad20a2
+--- /dev/null
++++ b/src/lib/graphGeometry.ts
+@@ -0,0 +1,24 @@
++export const ROW_HEIGHT = 24
++export const LANE_GAP = 16
++export const GRAPH_NODE_COLUMN_X = 16
++export const NODE_RADIUS = 4
++
++export const laneX = (lane: number) => GRAPH_NODE_COLUMN_X + lane * LANE_GAP
++
++// The gap between the graph column and a row's text content.
++export const ROW_CONTENT_GAP = 4
++
++/** Total width of the graph column for a lane count — the SVG width and the gutter. */
++export function graphColumnWidth(laneCount: number): number {
++  return GRAPH_NODE_COLUMN_X * 2 + Math.max(0, laneCount - 1) * LANE_GAP
++}
++
++/**
++ * Left offset where a row's text content (refs/subject) begins for a given lane
++ * count — the exact padding the commit rows use. Exported so a host can align a
++ * non-commit row (the working-tree node above HEAD) with the commit subjects
++ * instead of guessing a fixed inset that drifts as lanes are added.
++ */
++export function graphContentLeft(laneCount: number): number {
++  return Math.max(68, graphColumnWidth(laneCount) + ROW_CONTENT_GAP)
++}

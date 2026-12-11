@@ -1,0 +1,42 @@
+#!/bin/bash
+set -euo pipefail
+kit=$(cd -- "$(dirname -- "$0")" && pwd)
+if [[ ${1:-} == --workspace-ssh ]]; then
+    shift
+    ssh_args=("$@")
+    [[ $# -ge 2 && ${ssh_args[$#-2]} == -- ]] || exit 2
+    host=${!#}
+else
+    host=${1:-}
+    if [[ -z $host && -t 0 ]]; then
+        read -r -p 'Git Graph を更新する SSH 接続先を入力してください: ' host
+    fi
+    if [[ $# -gt 1 || -z $host || $host == -* || $host =~ [[:space:]] ]]; then
+        echo 'Usage: update-gg.command SSH_HOST' >&2
+        exit 2
+    fi
+    ssh_args=(-T -o ConnectTimeout=10 -o ClearAllForwardings=yes -- "$host")
+fi
+runtime=$(/usr/bin/ssh "${ssh_args[@]}" 'sh -s' < "$kit/scripts/gg-runtime-target")
+case "$runtime" in
+    bun-linux-x64-baseline|bun-linux-aarch64|bun-linux-x64-musl-baseline|bun-linux-aarch64-musl|bun-darwin-aarch64|bun-darwin-x64-baseline) ;;
+    *) echo "SSH ホストの実行環境を判別できません: $runtime" >&2; exit 1 ;;
+esac
+python3 "$kit/scripts/install-gg" --verify-assets "$runtime"
+printf '%s に通常版 Git Graph を転送しています (%s)。\n' "$host" "$runtime"
+COPYFILE_DISABLE=1 /usr/bin/tar --format ustar --no-xattrs -C "$kit" -cf - \
+    scripts/gg-host.mjs release.json gg-dist.tar.gz "$runtime.tgz" |
+    /usr/bin/ssh "${ssh_args[@]}" 'set -eu
+        umask 077
+        store="$HOME/.local/share/cmux-devkit"
+        mkdir -p "$store"
+        stage=$(mktemp -d "$store/.gg-transfer.XXXXXXXX")
+        trap '\''rm -rf "$stage"'\'' EXIT
+        tar -xf - -C "$stage"
+        set -- "$stage"/bun-*.tgz
+        archive=$1
+        name=${archive##*/}
+        tar -xOzf "$archive" package/bin/bun > "$stage/bun"
+        chmod 700 "$stage/bun"
+        "$stage/bun" "$stage/scripts/gg-host.mjs" --install "$stage" "${name%.tgz}"'
+printf '%s の Git Graph を更新しました。shibuki で対象のペインを選び、⌘G を押してください。\n' "$host"

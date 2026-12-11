@@ -1,0 +1,19 @@
+--- a/Sources/FileExplorerStore.swift
++++ b/Sources/FileExplorerStore.swift
+@@ -717,10 +717,14 @@
+         to localURL: URL
+     ) async throws {
+         let escapedPath = Self.remoteShellPathWord(path)
+-        let outputURL = localURL
++        try await Self.download(command: "test -f \(escapedPath) && cat -- \(escapedPath)",
++                                connection: connection, to: localURL)
++    }
++
++    nonisolated static func download(command: String, connection: SSHFileExplorerConnection, to outputURL: URL) async throws {
+         let commandProcess = SSHDownloadCommandProcess(
+             connection: connection,
+-            command: "test -f \(escapedPath) && cat -- \(escapedPath)",
++            command: command,
+             outputURL: outputURL
+         )
+         let result = try await withTaskCancellationHandler {

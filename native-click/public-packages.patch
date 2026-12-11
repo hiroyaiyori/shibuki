@@ -1,0 +1,21 @@
+--- a/scripts/reload.sh
++++ b/scripts/reload.sh
+@@ -1656,6 +1656,8 @@
+ fi
+ 
+ XCODEBUILD_ARGS=(
++  -packageAuthorizationProvider netrc
++  -scmProvider system
+   -project cmux.xcodeproj
+   -scheme cmux
+   -configuration "$BUILD_CONFIGURATION"
+@@ -2128,7 +2130,8 @@
+   # The installer verifies the published manifest's build-provenance attestation
+   # through gh. A dev Mac without an authenticated gh is the one explicit
+   # exception; the installer prints the unattested warning in that case.
+-  if ! command -v gh >/dev/null 2>&1 || ! gh auth token >/dev/null 2>&1; then
++  if [[ -z "${CMUX_TUI_CLIENT_LOCAL:-}" ]] &&
++     { ! command -v gh >/dev/null 2>&1 || ! gh auth token >/dev/null 2>&1; }; then
+     cmux_tui_install_args+=(--allow-unattested)
+   fi
+   "$PWD/scripts/install-cmux-tui-client.sh" "${cmux_tui_install_args[@]}"

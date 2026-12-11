@@ -1,0 +1,65 @@
+--- a/Sources/TabManager.swift
++++ b/Sources/TabManager.swift
+@@ -4616,6 +4616,7 @@
+ 
+     /// Create a new terminal surface in the focused pane of the selected workspace
+     func newSurface() {
++        if let workspace = selectedWorkspace, DevKitContainerGroups.shared.inheritTerminal(in: workspace) { return }
+         // Cmd+T should always focus the newly created surface.
+         selectedWorkspace?.clearSplitZoom()
+         selectedWorkspace?.newTerminalSurfaceInFocusedPane(focus: true)
+--- a/Sources/GhosttyTerminalView.swift
++++ b/Sources/GhosttyTerminalView.swift
+@@ -9141,7 +9141,7 @@
+            workspace.terminalLinkIsRemoteTerminal(terminalSurface.id),
+            let panel = workspace.terminalPanel(for: terminalSurface.id) {
+             if let destination = workspace.remoteTerminalFilePreviewConfiguration(for: terminalSurface.id)?.destination,
+-               WorkspacePathPreview.load(workspace: workspace.id, destination: destination) != nil {
++               DevKitContainerGroups.shared.target(workspace, terminalSurface.id) != nil || (!DevKitContainerGroups.shared.grouped(workspace) && WorkspacePathPreview.load(workspace: workspace.id, destination: destination) != nil) {
+                 if let snapshot = TerminalGridPath.snapshot(surface: surface, x: resolvedPoint.x,
+                                                             y: bounds.height - resolvedPoint.y) {
+                     let tokens = TerminalGridPath.tokens(in: snapshot.line, column: snapshot.column)
+--- a/Sources/RemoteTerminalFilePreviewCoordinator.swift
++++ b/Sources/RemoteTerminalFilePreviewCoordinator.swift
+@@ -69,14 +69,20 @@
+         let tuiAttemptID = workspace.sshTuiConnectionAttemptID
+         let projectionResource = SurfaceCatalog.shared.projectionIncludingPendingRestore(forPanel: sourcePanelID)?.resource
+         // Use the container root only for workspace bindings installed on this Mac.
+-        let binding = WorkspacePathPreview.load(workspace: workspace.id, destination: configuration.destination)
++        let groups = DevKitContainerGroups.shared
++        let group = groups.target(workspace, sourcePanelID)
++        let binding = group?.preview ?? (groups.grouped(workspace) ? nil : WorkspacePathPreview.load(workspace: workspace.id, destination: configuration.destination))
+         let previewURL = binding.flatMap { binding -> URL? in
+             let host = String(configuration.destination.split(separator: "@").last ?? "")
++            // Preserve relative spellings until the guest can read this particular shell's cwd.
++            let prefix = "/.nmux-path-" + UUID().uuidString + "/"
+             let paths = RemoteTerminalPathResolver().candidates(
+-                tokens: tokens, workingDirectory: binding.root, homeDirectory: nil, remoteHost: host
+-            )
+-            return binding.url(workspace: workspace.id, paths: paths)
+-        }
++                tokens: tokens, workingDirectory: group == nil ? binding.root : prefix,
++                homeDirectory: group?.home, remoteHost: host
++            ).map { $0.hasPrefix(prefix) ? "./" + String($0.dropFirst(prefix.count)) : $0 }
++            return binding.url(workspace: workspace.id, paths: paths, session: group?.session)
++        }
++        if group != nil && previewURL == nil { NSSound.beep(); return true }
+         let task = Task { [weak self, weak workspace, weak panel, weak sourceSurface] in
+             defer {
+                 if self?.tasks[sourcePanelID]?.id == requestID {
+@@ -117,12 +123,13 @@
+                 }
+                 if previewURL != nil {
+                     guard let pane = workspace.paneId(forPanelId: sourcePanelID),
+-                          workspace.newBrowserSurface(inPane: pane, url: targetURL, focus: true,
++                          let preview = workspace.newBrowserSurface(inPane: pane, url: targetURL, focus: true,
+                                                       bypassInsecureHTTPHostOnce: "localhost",
+-                                                      allowsExternalBrowserFallback: false) != nil else {
++                                                      allowsExternalBrowserFallback: false) else {
+                         NSSound.beep()
+                         return
+                     }
++                    if let group { groups.assign(group, workspace: workspace, panel: preview.id) }
+                     return
+                 }
+                 let opened = CommandClickFileOpenRouter.openInCmux(

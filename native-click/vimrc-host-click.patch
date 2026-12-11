@@ -1,0 +1,301 @@
+--- a/Sources/Panels/FilePreviewTextEditor.swift
++++ b/Sources/Panels/FilePreviewTextEditor.swift
+@@ -118,6 +118,7 @@
+             gutterBackgroundColor: gutterBackgroundColor
+         )
+         guard let textView = scrollView.documentView as? SavingTextView else { return }
++        if panelChanged { textView.vim?.finishPendingInput(in: textView) }
+         context.coordinator.panel = panel
+         context.coordinator.panelIdentity = panelIdentity
+         textView.vim = vim
+@@ -426,7 +427,7 @@
+ 
+ final class SavingTextView: NSTextView {
+     weak var vim: FileEditorVim? {
+-        didSet { if oldValue !== vim { invalidateVimCursor() } }
++        didSet { if oldValue !== vim { oldValue?.finishPendingInput(in: self); invalidateVimCursor() } }
+     }
+ 
+     override var shouldDrawInsertionPoint: Bool {
+@@ -448,11 +449,12 @@
+     override func keyDown(with event: NSEvent) {
+         if let vim {
+             let previousMode = vim.mode
+-            let handled = vim.handle(event, in: self) { action in
+-                if let document = panel as? any HostedVimDocument {
+-                    vim.execute(action, on: document, editable: isEditable)
+-                } else if action == .write, isEditable {
+-                    panel?.saveTextContent()
++            let handled = vim.handle(event, in: self) { [weak self, weak vim] action in
++                guard let self, let vim else { return }
++                if let document = self.panel as? any HostedVimDocument {
++                    vim.execute(action, on: document, editable: self.isEditable)
++                } else if action == .write, self.isEditable {
++                    self.panel?.saveTextContent()
+                 }
+             }
+             if previousMode != vim.mode { invalidateVimCursor() }
+@@ -462,6 +464,7 @@
+     }
+ 
+     override func mouseDown(with event: NSEvent) {
++        vim?.finishPendingInput(in: self)
+         if let vim, vim.mode != .insert { vim.reset() }
+         super.mouseDown(with: event)
+     }
+@@ -538,6 +541,7 @@
+     }
+ 
+     override func resignFirstResponder() -> Bool {
++        vim?.finishPendingInput(in: self)
+         let didResign = super.resignFirstResponder()
+         if didResign {
+             invalidateVimCursor()
+@@ -551,6 +555,7 @@
+         guard event.type == .keyDown else {
+             return super.performKeyEquivalent(with: event)
+         }
++        if event.modifierFlags.contains(.command) { vim?.finishPendingInput(in: self) }
+         if handleEditorShortcut(event) {
+             return true
+         }
+--- a/Sources/RemoteTerminalFilePreviewCoordinator.swift
++++ b/Sources/RemoteTerminalFilePreviewCoordinator.swift
+@@ -12,7 +12,15 @@
+     private let cacheDirectory: URL
+     private let clock: any Clock<Duration>
+     private let timeout: Duration
+-    private var tasks: [UUID: (id: UUID, task: Task<Void, Never>)] = [:]
++    private struct PendingOpen {
++        let id: UUID
++        let task: Task<Void, Never>
++        let tokens: [String]
++        let filesOnly: Bool
++        let directory: String?
++        let isCurrent: @MainActor () -> Bool
++    }
++    private var tasks: [UUID: PendingOpen] = [:]
+ 
+     init(
+         defaults: UserDefaults,
+@@ -39,14 +47,17 @@
+         guard !tokens.isEmpty,
+               let configuration = workspace.remoteTerminalFilePreviewConfiguration(for: sourcePanelID),
+               let panel = workspace.terminalPanel(for: sourcePanelID) else { return false }
+-        tasks[sourcePanelID]?.task.cancel()
+         let settings = FileRouteSettingsStore(defaults: defaults)
+         guard !ManagedFileTransferPolicy.isDisabled,
+               settings.supportedFileRouteEnabled ||
+                 (settings.markdownRouteEnabled && tokens.contains { FileRouteSettingsStore.isMarkdownPath($0.trimmingTrailingTerminalPunctuation()) }) else {
++            tasks[sourcePanelID]?.task.cancel()
+             return true
+         }
+         let directory = workspace.effectivePanelDirectory(panelId: sourcePanelID)
++        if let pending = tasks[sourcePanelID], pending.tokens == tokens, pending.filesOnly == confirmedFileOnly,
++           pending.directory == directory, !pending.task.isCancelled, pending.isCurrent() { return true }
++        tasks[sourcePanelID]?.task.cancel()
+         let provider = SSHFileExplorerProvider(
+             destination: configuration.destination,
+             port: configuration.port,
+@@ -88,30 +99,32 @@
+             return true
+         }
+         let useFilePreview = group != nil || (binding == nil && DevKitNavigation.isEnabled(defaults: defaults))
+-        let task = Task { [weak self, weak workspace, weak panel, weak sourceSurface] in
++        let sourceIsCurrent: @MainActor () -> Bool = { [weak workspace, weak panel, weak sourceSurface] in
++            guard let workspace, let panel, let sourceSurface,
++                  !ManagedFileTransferPolicy.isDisabled,
++                  !workspace.isRetiredFromOwningTabManager,
++                  workspace.remoteTerminalFilePreviewConfiguration(for: sourcePanelID) == configuration,
++                  workspace.terminalPanel(for: sourcePanelID) === panel,
++                  panel.surface === sourceSurface,
++                  sourceSurface.terminalLifecycleId == lifecycleID,
++                  workspace.remoteTerminalAttemptIDsBySurfaceId[sourcePanelID] == attemptID,
++                  workspace.sshTuiConnectionAttemptID == tuiAttemptID,
++                  SurfaceCatalog.shared.projectionIncludingPendingRestore(forPanel: sourcePanelID)?.resource == projectionResource,
++                  sourceSurface.owningWorkspace() === workspace,
++                  workspace.owningTabManager?.selectedTabId == workspace.id,
++                  workspace.focusedPanelId == sourcePanelID,
++                  panel.hostedView.window?.isKeyWindow == true,
++                  groups.target(workspace, sourcePanelID)?.container == group?.container,
++                  groups.target(workspace, sourcePanelID)?.session == group?.session else { return false }
++            return true
++        }
++        let task = Task { [weak self, weak workspace, weak panel] in
+             defer {
+                 if self?.tasks[sourcePanelID]?.id == requestID {
+                     self?.tasks.removeValue(forKey: sourcePanelID)
+                 }
+             }
+-            @MainActor func isCurrent() -> Bool {
+-                guard let workspace, let panel, let sourceSurface,
+-                      !ManagedFileTransferPolicy.isDisabled,
+-                      !workspace.isRetiredFromOwningTabManager,
+-                      workspace.remoteTerminalFilePreviewConfiguration(for: sourcePanelID) == configuration,
+-                      workspace.terminalPanel(for: sourcePanelID) === panel,
+-                      panel.surface === sourceSurface,
+-                      sourceSurface.terminalLifecycleId == lifecycleID,
+-                      workspace.remoteTerminalAttemptIDsBySurfaceId[sourcePanelID] == attemptID,
+-                      workspace.sshTuiConnectionAttemptID == tuiAttemptID,
+-                      SurfaceCatalog.shared.projectionIncludingPendingRestore(forPanel: sourcePanelID)?.resource == projectionResource,
+-                      sourceSurface.owningWorkspace() === workspace,
+-                      workspace.owningTabManager?.selectedTabId == workspace.id,
+-                      workspace.focusedPanelId == sourcePanelID,
+-                      panel.hostedView.window?.isKeyWindow == true,
+-                      !Task.isCancelled else { return false }
+-                return true
+-            }
++            @MainActor func isCurrent() -> Bool { !Task.isCancelled && sourceIsCurrent() }
+             do {
+                 if useFilePreview {
+                     guard let workspace, let pane = workspace.paneId(forPanelId: sourcePanelID), isCurrent() else { return }
+@@ -185,7 +198,8 @@
+                 NSSound.beep()
+             }
+         }
+-        tasks[sourcePanelID] = (requestID, task)
++        tasks[sourcePanelID] = PendingOpen(id: requestID, task: task, tokens: tokens, filesOnly: confirmedFileOnly,
++                                            directory: directory, isCurrent: sourceIsCurrent)
+         return true
+     }
+ 
+--- a/Packages/macOS/CmuxSettingsUI/Sources/CmuxSettingsUI/Sections/AppSection.swift
++++ b/Packages/macOS/CmuxSettingsUI/Sources/CmuxSettingsUI/Sections/AppSection.swift
+@@ -1021,6 +1021,8 @@
+             String(localized: "settings.app.fileEditorVimMode", defaultValue: "File Editor Vim Mode"),
+             subtitle: String(localized: "settings.app.fileEditorVimMode.subtitle", defaultValue: "Use Vim keys in the file editor. Press i to type and Esc to return to Normal mode.")
+         ) {
++            Button(String(localized: "settings.app.editVimRC", defaultValue: "Edit vimrc…")) { NmuxVimRCFile.open() }
++                .accessibilityIdentifier("SettingsEditFileEditorVimRC")
+             Toggle("", isOn: $enabled)
+                 .labelsHidden()
+                 .controlSize(.small)
+--- a/Sources/GhosttyTerminalView.swift
++++ b/Sources/GhosttyTerminalView.swift
+@@ -8697,8 +8697,7 @@
+     private func openDoubleClickedFile(at point: NSPoint, surface: ghostty_surface_t) {
+         guard let terminalSurface, let workspace = terminalSurface.owningWorkspace(),
+               let panel = workspace.terminalPanel(for: terminalSurface.id),
+-              let hit = TerminalGridPath.snapshot(surface: surface, x: point.x, y: bounds.height - point.y)
+-                ?? visibleWordPathSnapshot(at: point, panel: panel) else { return }
++              let hit = terminalPathHit(at: point, surface: surface, panel: panel) else { return }
+         let tokens = TerminalGridPath.tokens(in: hit.line, column: hit.column)
+         if workspace.terminalLinkIsRemoteTerminal(terminalSurface.id) {
+             _ = remoteFilePreviewCoordinator.open(workspace: workspace, sourcePanelID: terminalSurface.id,
+@@ -9104,14 +9103,19 @@
+         return (visibleLines[visibleRow], column)
+     }
+ 
++    private func terminalPathHit(at point: NSPoint, surface: ghostty_surface_t, panel: TerminalPanel) -> (line: String, column: Int)? {
++        TerminalGridPath.snapshot(surface: surface, x: point.x, y: bounds.height - point.y)
++            ?? visibleWordPathSnapshot(at: point, panel: panel)
++    }
++
+     private func resolveVisibleWordPath(
+         at point: NSPoint,
+         cwd: String,
+         workspace: Workspace,
+         terminalSurface: TerminalSurface
+     ) -> WordPathResolution? {
+-        guard let panel = wordPathSnapshotTerminalPanel(workspace: workspace, terminalSurface: terminalSurface),
+-              let snapshot = visibleWordPathSnapshot(at: point, panel: panel),
++        guard let surface, let panel = wordPathSnapshotTerminalPanel(workspace: workspace, terminalSurface: terminalSurface),
++              let snapshot = terminalPathHit(at: point, surface: surface, panel: panel),
+               let resolution = TerminalPathResolver().resolveVisibleLinePath(
+                   snapshot.line, column: snapshot.column, cwd: cwd
+               ) else { return nil }
+@@ -9169,23 +9173,10 @@
+            workspace.remoteConfiguration?.transport == .ssh,
+            workspace.terminalLinkIsRemoteTerminal(terminalSurface.id),
+            let panel = workspace.terminalPanel(for: terminalSurface.id) {
+-            if let destination = workspace.remoteTerminalFilePreviewConfiguration(for: terminalSurface.id)?.destination,
+-               DevKitContainerGroups.shared.target(workspace, terminalSurface.id) != nil || (!DevKitContainerGroups.shared.grouped(workspace) && WorkspacePathPreview.load(workspace: workspace.id, destination: destination) != nil) {
+-                if let snapshot = TerminalGridPath.snapshot(surface: surface, x: resolvedPoint.x,
+-                                                            y: bounds.height - resolvedPoint.y) {
+-                    let tokens = TerminalGridPath.tokens(in: snapshot.line, column: snapshot.column)
+-                    _ = openRemoteFilePreview(tokens: tokens)
+-                } else if let snapshot = visibleWordPathSnapshot(at: resolvedPoint, panel: panel) {
+-                    let tokens = TerminalGridPath.tokens(in: snapshot.line, column: snapshot.column)
+-                    _ = openRemoteFilePreview(tokens: tokens)
+-                }
+-                return nil
+-            }
+-            if let snapshot = visibleWordPathSnapshot(at: resolvedPoint, panel: panel) {
+-                let tokens = TerminalGridPath.tokens(in: snapshot.line, column: snapshot.column)
+-                _ = openRemoteFilePreview(tokens: tokens)
+-                return nil
+-            }
++            if let hit = terminalPathHit(at: resolvedPoint, surface: surface, panel: panel) {
++                _ = openRemoteFilePreview(tokens: TerminalGridPath.tokens(in: hit.line, column: hit.column))
++            }
++            return nil
+         }
+ 
+         var resolvedPath: WordPathResolution?
+--- a/Resources/Localizable.xcstrings
++++ b/Resources/Localizable.xcstrings
+@@ -299210,6 +299210,64 @@
+         }
+       }
+     },
++    "settings.app.editVimRC": {
++      "localizations": {
++        "ja": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "vimrc を編集…"
++          }
++        },
++        "en": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "Edit vimrc…"
++          }
++        },
++        "de": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "vimrc bearbeiten…"
++          }
++        },
++        "fr": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "Modifier vimrc…"
++          }
++        },
++        "es": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "Editar vimrc…"
++          }
++        },
++        "ko": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "vimrc 편집…"
++          }
++        },
++        "zh-Hans": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "编辑 vimrc…"
++          }
++        },
++        "zh-Hant": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "編輯 vimrc…"
++          }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "تحرير vimrc…"
++          }
++        }
++      }
++    },
+     "settings.app.fileEditorVimMode" : {
+       "localizations" : {
+         "en" : {

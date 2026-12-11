@@ -1,0 +1,310 @@
+--- a/Sources/Panels/MarkdownPanelFileLinkResolver.swift
++++ b/Sources/Panels/MarkdownPanelFileLinkResolver.swift
+@@ -2,6 +2,10 @@
+ 
+ enum MarkdownPanelFileLinkResolver {
+     private static let markdownExtensions: Set<String> = ["md", "markdown", "mkd", "mdx"]
++
++    static func isMarkdownFile(_ url: URL) -> Bool {
++        markdownExtensions.contains(url.pathExtension.lowercased())
++    }
+ 
+     static func isMarkdownPathLike(_ rawPath: String) -> Bool {
+         let trimmed = stripFragmentAndQuery(rawPath)
+--- a/Sources/Panels/FilePreviewPanel.swift
++++ b/Sources/Panels/FilePreviewPanel.swift
+@@ -945,7 +945,7 @@
+         "bash", "c", "cc", "cfg", "conf", "cpp", "cs", "css", "csv", "cts", "env",
+         "erl", "ex", "exs", "fish", "go", "h", "hpp", "hrl", "htm", "html", "ini",
+         "java", "js", "json",
+-        "jsx", "kt", "log", "m", "markdown", "md", "mdx", "mm", "mts", "plist",
++        "jsx", "kt", "log", "m", "markdown", "md", "mdx", "mkd", "mm", "mts", "plist",
+         "py", "rb", "rs", "sh", "sql", "swift", "toml", "ts", "tsx", "tsv", "txt",
+         "xml", "yaml", "yml", "zsh"
+     ]
+@@ -1297,6 +1297,23 @@
+     private let textLoadCoordinator = FilePreviewLatestLoadCoordinator<FilePreviewTextLoader.Result>()
+     private let modeLoadCoordinator = FilePreviewLatestLoadCoordinator<FilePreviewMode>()
+ 
++    @Published private(set) var markdownPreview: MarkdownRendererSession?
++
++    var offersMarkdownPreview: Bool {
++        previewMode == .text && !isFileUnavailable && MarkdownPanelFileLinkResolver.isMarkdownFile(fileURL)
++    }
++
++    func toggleMarkdownPreview() {
++        guard offersMarkdownPreview, !isClosed else { return }
++        if let session = markdownPreview {
++            markdownPreview = nil
++            session.close()
++            focus()
++        } else {
++            markdownPreview = MarkdownRendererSession()
++        }
++    }
++
+     var fileURL: URL {
+         URL(fileURLWithPath: filePath)
+     }
+@@ -1368,6 +1385,8 @@
+         textLoadCoordinator.cancel()
+         modeLoadCoordinator.cancel()
+         selectionReader.close()
++        markdownPreview?.close()
++        markdownPreview = nil
+         nativeViewSessions.closeAll()
+         textView = nil
+         focusCoordinator.unregisterAll()
+@@ -1376,6 +1395,9 @@
+     func refreshRemotePreview() { if let remotePreviewRefresh { remotePreviewRefresh() } else { _ = reloadFromDisk() } }
+ 
+     func readSurfaceSelection() async -> SurfaceSelectionReadResult {
++        if let markdownPreview {
++            return await markdownPreview.readSurfaceSelection(filePath: cloudPreviewRemotePath ?? filePath)
++        }
+         guard previewMode == .text else { return .unsupported }
+         return .snapshot(await selectionReader.read(
+             textView: textView,
+@@ -1427,6 +1449,7 @@
+     }
+ 
+     func retryPendingFocus() {
++        guard markdownPreview == nil else { return }
+         focusCoordinator.fulfillPendingFocusIfNeeded()
+     }
+ 
+@@ -1482,10 +1505,18 @@
+         case .terminal, .browser, .project:
+             return false
+         }
++        if let markdownPreview {
++            guard let view = markdownPreview.webView, let window = view.window else { return false }
++            return window.makeFirstResponder(view)
++        }
+         return focusCoordinator.focus(filePreviewIntent)
+     }
+ 
+     func ownedFocusIntent(for responder: NSResponder, in window: NSWindow) -> PanelFocusIntent? {
++        if let webView = markdownPreview?.webView, let view = responder as? NSView,
++           webView.window === window, view === webView || view.isDescendant(of: webView) {
++            return .filePreview(.textEditor)
++        }
+         if let intent = focusCoordinator.ownedIntent(for: responder, in: window) {
+             return .filePreview(intent)
+         }
+@@ -1583,6 +1614,8 @@
+         if mode != .text {
+             textLoadCoordinator.cancel()
+         }
++        markdownPreview?.close()
++        markdownPreview = nil
+         previewMode = mode
+         setTabMetadataDisplayIcon(FilePreviewKindResolver.iconName(for: mode))
+         focusCoordinator.notePreferredIntent(Self.defaultFocusIntent(for: mode))
+@@ -1777,6 +1810,10 @@
+             filePath: panel.filePath,
+             foregroundColor: themeForegroundColor
+         ) {
++            if panel.offersMarkdownPreview {
++                MarkdownSourcePreviewButton(showingPreview: panel.markdownPreview != nil,
++                                            toggle: panel.toggleMarkdownPreview)
++            }
+             if panel.previewMode == .text {
+                 PanelHeaderIconButton(
+                     systemName: "arrow.counterclockwise",
+@@ -1812,7 +1849,7 @@
+             case .text:
+                 FilePreviewTextEditor(
+                     panel: panel,
+-                    isVisibleInUI: isVisibleInUI,
++                    isVisibleInUI: isVisibleInUI && panel.markdownPreview == nil,
+                     themeBackgroundColor: contentBackgroundColor,
+                     themeForegroundColor: themeForegroundColor,
+                     drawsBackground: appearance.drawsContentBackground,
+@@ -1820,6 +1857,30 @@
+                     wordWrap: fileEditorWordWrap,
+                     filePath: panel.filePath
+                 )
++                .opacity(panel.markdownPreview == nil ? 1 : 0)
++                .allowsHitTesting(panel.markdownPreview == nil)
++                .accessibilityHidden(panel.markdownPreview != nil)
++                .overlay {
++                    if let session = panel.markdownPreview {
++                        MarkdownWebRenderer(
++                            markdown: panel.textContent,
++                            theme: .resolve(backgroundColor: appearance.backgroundColor),
++                            backgroundColor: contentBackgroundColor,
++                            isVisibleInUI: isVisibleInUI,
++                            panelId: panel.id, workspaceId: panel.workspaceId,
++                            filePath: panel.cloudPreviewRemotePath == nil ? panel.filePath : nil,
++                            fontSize: MarkdownFontSizeSettings.resolvedDefault(),
++                            fontFamily: MarkdownFontFamily.resolvedDefault(),
++                            maxContentWidth: MarkdownMaxWidthSettings.resolvedDefault(),
++                            session: session, onRequestPanelFocus: onRequestPanelFocus,
++                            onViewAttachedToWindow: { [weak panel, weak session] in
++                                if isFocused, isVisibleInUI, let panel, let session, panel.markdownPreview === session {
++                                    panel.focus()
++                                }
++                            }
++                        )
++                    }
++                }
+             case .pdf:
+                 FilePreviewPDFView(
+                     panel: panel,
+--- a/Sources/Panels/MarkdownPanelView.swift
++++ b/Sources/Panels/MarkdownPanelView.swift
+@@ -169,19 +169,8 @@
+     }
+ 
+     private var markdownModeButton: some View {
+-        switch panel.displayMode {
+-        case .preview:
+-            PanelHeaderIconButton(
+-                systemName: "doc.plaintext",
+-                label: String(localized: "markdown.mode.showTextEdit", defaultValue: "Show TextEdit"),
+-                action: { panel.setDisplayMode(.text) }
+-            )
+-        case .text:
+-            PanelHeaderIconButton(
+-                systemName: "eye",
+-                label: String(localized: "markdown.mode.showPreview", defaultValue: "Show Preview"),
+-                action: { panel.setDisplayMode(.preview) }
+-            )
++        MarkdownSourcePreviewButton(showingPreview: panel.displayMode == .preview) {
++            panel.setDisplayMode(panel.displayMode == .preview ? .text : .preview)
+         }
+     }
+ 
+@@ -294,6 +283,26 @@
+ 
+ // MARK: - Toolbar
+ 
++struct MarkdownSourcePreviewButton: View {
++    let showingPreview: Bool
++    let toggle: () -> Void
++
++    var body: some View {
++        Button(action: toggle) {
++            Label(
++                showingPreview ? String(localized: "markdown.mode.source", defaultValue: "Source")
++                               : String(localized: "markdown.mode.preview", defaultValue: "Preview"),
++                systemImage: showingPreview ? "doc.plaintext" : "eye"
++            )
++            .labelStyle(.titleAndIcon)
++            .fixedSize()
++        }
++        .buttonStyle(.bordered)
++        .controlSize(.small)
++        .accessibilityIdentifier("nmux.markdown.toggle")
++    }
++}
++
+ private struct MarkdownPanelToolbar: View {
+     let confirmation: String?
+     let onCopyMarkdown: () -> Void
+--- a/Sources/Panels/MarkdownWebRenderer.swift
++++ b/Sources/Panels/MarkdownWebRenderer.swift
+@@ -14,7 +14,8 @@
+     let isVisibleInUI: Bool
+     let panelId: UUID
+     let workspaceId: UUID
+-    let filePath: String
++    /// A remote file preview carries document text without a local resource origin.
++    let filePath: String?
+     /// Body font size in points, applied as `pageZoom` and to shell-managed SVG zoom.
+     let fontSize: Double
+     /// Body prose font-family name (empty = System). Applied as an inline
+@@ -160,7 +161,7 @@
+         var onMarkdownRendered: (() -> Void)?
+         var panelId: UUID = UUID()
+         var workspaceId: UUID = UUID()
+-        var filePath: String = ""
++        var filePath: String?
+         private var pendingMarkdown: String = ""
+         private var pendingTheme: MarkdownWebTheme = .resolve(backgroundColor: GhosttyBackgroundTheme.currentColor())
+         private var lastMarkdown: String? = nil
+@@ -213,7 +214,7 @@
+         }
+ #endif
+ 
+-        func bind(panelId: UUID, workspaceId: UUID, filePath: String) {
++        func bind(panelId: UUID, workspaceId: UUID, filePath: String?) {
+             self.panelId = panelId
+             self.workspaceId = workspaceId
+             self.filePath = filePath
+@@ -309,10 +310,10 @@
+             isShellLoading = true
+             remoteImageApprovals.revokeAll()
+             let html = MarkdownViewerAssets.shared.shellHTML(isDark: theme.isDark)
+-            let baseURL = URL(fileURLWithPath: filePath)
++            let baseURL = filePath.map { URL(fileURLWithPath: $0) } ?? URL(string: "about:blank")!
+             pendingShellBaseURL = baseURL
+ #if DEBUG
+-            NSLog("MarkdownPanel.loadShell filePath=\(filePath) baseURL=\(baseURL.absoluteString) htmlBytes=\(html.utf8.count)")
++            NSLog("MarkdownPanel.loadShell baseURL=\(baseURL.absoluteString) htmlBytes=\(html.utf8.count)")
+ #endif
+             webView?.loadHTMLString(html, baseURL: baseURL)
+         }
+@@ -626,8 +627,7 @@
+                 return nil
+             }
+ 
+-            let markdownFilePath = filePath.trimmingCharacters(in: .whitespacesAndNewlines)
+-            guard !markdownFilePath.isEmpty else {
++            guard let markdownFilePath = filePath, !markdownFilePath.isEmpty else {
+                 return nil
+             }
+ 
+@@ -688,7 +688,7 @@
+         private func resolvedMarkdownFilePath(_ rawPath: String) -> String? {
+             let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+             guard !trimmed.isEmpty else { return nil }
+-            guard MarkdownPanelFileLinkResolver.isMarkdownPathLike(trimmed) else { return nil }
++            guard let filePath, MarkdownPanelFileLinkResolver.isMarkdownPathLike(trimmed) else { return nil }
+             return MarkdownPanelFileLinkResolver.resolve(rawPath: trimmed, relativeToMarkdownFile: filePath)
+         }
+ 
+@@ -929,6 +929,7 @@
+         /// settings send the URL out, or the panel can't be located in any
+         /// workspace.
+         private func handleExternalLink(_ url: URL) {
++            if filePath == nil && (url.isFileURL || url.scheme == nil || url.scheme == "about") { return }
+ #if DEBUG
+             NSLog("MarkdownPanel.handleExternalLink url=\(url.absoluteString)")
+ #endif
+@@ -983,7 +984,7 @@
+             if (url.scheme == nil || url.scheme == "about"), (url.host ?? "").isEmpty {
+                 return true
+             }
+-            if url.isFileURL {
++            if url.isFileURL, let filePath {
+                 let targetPath = (url.path as NSString).standardizingPath
+                 let currentPath = (filePath as NSString).standardizingPath
+                 let currentDirectory = ((filePath as NSString).deletingLastPathComponent as NSString).standardizingPath
+--- a/Sources/Panels/MarkdownWebSupport.swift
++++ b/Sources/Panels/MarkdownWebSupport.swift
+@@ -450,7 +450,7 @@
+     func coordinator(
+         panelId: UUID,
+         workspaceId: UUID,
+-        filePath: String
++        filePath: String?
+     ) -> MarkdownWebRenderer.Coordinator {
+         ownedCoordinator.bind(panelId: panelId, workspaceId: workspaceId, filePath: filePath)
+         return ownedCoordinator
+--- a/Resources/Localizable.xcstrings
++++ b/Resources/Localizable.xcstrings
+@@ -241067,6 +241067,12 @@
+         }
+       }
+     },
++    "markdown.mode.source": {
++      "localizations": {
++        "en": { "stringUnit": { "state": "translated", "value": "Source" } },
++        "ja": { "stringUnit": { "state": "translated", "value": "原文" } }
++      }
++    },
+     "markdown.mode.text": {
+       "extractionState": "manual",
+       "localizations": {

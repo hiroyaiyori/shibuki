@@ -1,0 +1,78 @@
+#!/bin/bash
+set -euo pipefail
+
+app=${SHIBUKI_APP:-${NMUX_APP:-}}
+if [[ -z "$app" ]]; then
+    # Resolve a PATH symlink back to its own bundle, including nonstandard installs.
+    launcher=$0
+    while [[ -L "$launcher" ]]; do
+        next=$(readlink "$launcher")
+        if [[ "$next" == /* ]]; then launcher=$next; else launcher=$(dirname "$launcher")/$next; fi
+    done
+    bundled=$(cd -P -- "$(dirname "$launcher")" && pwd)
+    if [[ "$bundled" == *.app/Contents/Resources/bin ]]; then
+        app=${bundled%/Contents/Resources/bin}
+    else
+        app=/Applications/shibuki.app
+        for candidate in "$app" "$HOME/Applications/shibuki.app" "$HOME/Library/Application Support/cmux-devkit/Applications/shibuki.app"; do
+            if [[ -d "$candidate" ]]; then app=$candidate; break; fi
+        done
+    fi
+fi
+cli="$app/Contents/Resources/bin/cmux"
+if [ ! -x "$cli" ]; then
+    echo "sbk: CLI not found in $app. Install shibuki.app or set SHIBUKI_APP to its path." >&2
+    exit 1
+fi
+
+info="$app/Contents/Info.plist"
+socket=$(/usr/bin/plutil -extract LSEnvironment.CMUX_SOCKET_PATH raw -o - "$info")
+if [ -z "$socket" ]; then
+    echo "sbk: no control socket configured in $info" >&2
+    exit 1
+fi
+# A shell in official cmux can carry workspace IDs and credentials for its own socket.
+caller=${CMUX_SOCKET_PATH:-${CMUX_SOCKET:-}}
+if [ -n "$caller" ] && [ "$caller" != "$socket" ]; then
+    unset CMUX_WINDOW_ID CMUX_WORKSPACE_ID CMUX_TAB_ID CMUX_PANE_ID CMUX_PANEL_ID CMUX_SURFACE_ID
+    unset CMUX_SOCKET_PASSWORD CMUX_SOCKET_CAPABILITY
+fi
+unset CMUX_SOCKET
+CMUX_BUNDLE_ID=$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$info")
+export CMUX_BUNDLE_ID CMUX_SOCKET_PATH="$socket" CMUX_BUNDLED_CLI_PATH="$cli"
+# Filter explicit human-readable help only. Payloads after "--", terminal
+# output, JSON, file paths and command errors belong to the invoked command.
+help=false
+case "${1:-}" in
+    ''|help|-h|--help|version|--version|--skill|guide) help=true ;;
+    *) for arg in "$@"; do
+           case "$arg" in
+               --) break ;;
+               -h|--help|--skill) help=true; break ;;
+           esac
+       done ;;
+esac
+if ! "$help"; then exec "$cli" "$@"; fi
+"$cli" "$@" | /usr/bin/awk '
+    /^Environment:$/ { environment = 1; print "Terminal context:"; next }
+    environment && /^[[:space:]]/ { if (!context++) {
+        print "  The current terminal supplies the workspace and surface. Use --workspace or --surface to select another."
+        print "  Use --socket to target a specific control socket."
+    }; next }
+    { environment = 0 }
+    {
+        sub(/--password takes precedence, then CMUX_SOCKET_PASSWORD, then the password saved in Settings\./,
+            "Use --password to override the socket password saved in Settings.")
+        gsub(/~\/.config\/cmux\/cmux\.json/, "the settings file shown by `sbk settings path`")
+        gsub(/any existing cmux\.json file/, "the existing shibuki settings file")
+        gsub(/cmux\.json/, "settings JSON")
+        gsub(/control cmux via/, "control shibuki via")
+        gsub(/launches cmux if/, "launches shibuki if")
+        gsub(/Change cmux settings/, "Change shibuki settings")
+        gsub(/in cmux terminals/, "in shibuki terminals")
+        gsub(/the cmux socket/, "the shibuki socket")
+        gsub(/^cmux will /, "shibuki will ")
+        gsub(/cmux reports /, "shibuki reports ")
+        print
+    }
+' | /usr/bin/sed -E 's/(^|[[:space:]`])cmux([[:space:]`:,]|$)/\1sbk\2/g'

@@ -1,0 +1,584 @@
+--- a/Packages/macOS/CmuxSettings/Sources/CmuxSettings/Keys/AccountCatalogSection.swift
++++ b/Packages/macOS/CmuxSettings/Sources/CmuxSettings/Keys/AccountCatalogSection.swift
+@@ -9,6 +9,9 @@
+ /// ``AccountSection`` via an injected delegate (see ``AccountFlow``
+ /// in CmuxSettingsUI), not through this catalog.
+ public struct AccountCatalogSection: SettingCatalogSection {
++    /// The standalone DevKit omits hosted account, billing and Cloud UI.
++    public static let isAvailable = Bundle.main.object(forInfoDictionaryKey: "CMUXDevKitHideAccountFeatures") as? Bool != true
++
+     public let piiDisplayMode = DefaultsKey<PIIDisplayMode>(
+         id: "account.piiDisplayMode",
+         defaultValue: .visible,
+--- a/Packages/macOS/CmuxCloud/Sources/CmuxCloud/Machines/CloudMachinesFeature.swift
++++ b/Packages/macOS/CmuxCloud/Sources/CmuxCloud/Machines/CloudMachinesFeature.swift
+@@ -15,7 +15,7 @@
+ 
+     /// Whether Cloud can be discovered on this Mac.
+     public nonisolated static func isAvailable(policy: ManagedDevicePolicy) -> Bool {
+-        !policy.isEnforced(.disableCloud)
++        AccountCatalogSection.isAvailable && !policy.isEnforced(.disableCloud)
+     }
+ 
+     /// Whether Cloud work is enabled after local first-use activation.
+--- a/Sources/FeatureFlags.swift
++++ b/Sources/FeatureFlags.swift
+@@ -348,7 +348,9 @@
+             CmuxFeatureFlags.conversationSidebarFlag,
+             CmuxFeatureFlags.macAccountDirectoryFlag,
+             CmuxFeatureFlags.windowHintsFlag
+-        ]
++        ].filter { flag in
++            AccountCatalogSection.isAvailable || ![CmuxFeatureFlags.sidebarAccountButtonFlag.key, CmuxFeatureFlags.macAccountDirectoryFlag.key, CmuxFeatureFlags.goPlanFlag.key].contains(flag.key)
++        }
+     }()
+ 
+     var isMobileConnectButtonEnabled: Bool {
+@@ -360,7 +362,7 @@
+     }
+ 
+     var isSidebarAccountButtonEnabled: Bool {
+-        effectiveValue(for: Self.sidebarAccountButtonFlag)
++        AccountCatalogSection.isAvailable && effectiveValue(for: Self.sidebarAccountButtonFlag)
+     }
+ 
+     var isSidebarWorkspaceAgentSpinnerEnabled: Bool {
+--- a/Sources/VerticalTabsSidebar+EmptyAreasAndFooter.swift
++++ b/Sources/VerticalTabsSidebar+EmptyAreasAndFooter.swift
+@@ -1,3 +1,4 @@
++import CmuxSettings
+ import AppKit
+ import CmuxAppKitSupportUI
+ import CmuxCloud
+@@ -94,7 +95,8 @@
+         _ control: SidebarFooterControl,
+         presentationMode: WorkspacePresentationModeSettings.Mode
+     ) -> Bool {
+-        presentationMode != .minimal || control == .upgrade
++        if !AccountCatalogSection.isAvailable, [.account, .upgrade, .cloud].contains(control) { return false }
++        return presentationMode != .minimal || control == .upgrade
+     }
+ 
+     static func isUpgradeVisible(
+--- a/Sources/PricingPlansScreen.swift
++++ b/Sources/PricingPlansScreen.swift
+@@ -1,3 +1,4 @@
++import CmuxSettings
+ import CmuxCloud
+ import CmuxProductAnalytics
+ import AppKit
+@@ -41,6 +42,7 @@
+     /// already on the top tier or its plan is not yet known.
+     @MainActor
+     static var currentUpgradeOffer: CmuxPlanTier? {
++        guard AccountCatalogSection.isAvailable else { return nil }
+         guard let flow = AppDelegate.shared?.auth?.accountFlow else { return .pro }
+         return flow.upgradeOffer
+     }
+@@ -58,6 +60,7 @@
+         analytics: ProductAnalytics = .app,
+         open: @MainActor (ProUpgradeSource) -> Void = { presentAppPricingWeb(source: $0) }
+     ) {
++        guard AccountCatalogSection.isAvailable else { return }
+         analytics.track(.upgradeOpened(source, destination: .pricingPage))
+         open(source)
+     }
+@@ -68,6 +71,7 @@
+     /// entry is a no-op.
+     @MainActor
+     static func prefetch(source: ProUpgradeSource) {
++        guard AccountCatalogSection.isAvailable else { return }
+         guard BrowserAvailabilitySettings.isEnabled() else { return }
+         // When an upgrade workspace already exists, present() refocuses it and
+         // navigates its existing panel, so a prewarmed webview would go unused.
+@@ -88,6 +92,7 @@
+ 
+     @MainActor
+     static func presentAppPricingWeb(source: ProUpgradeSource) {
++        guard AccountCatalogSection.isAvailable else { return }
+         let url = appPricingURLForCurrentAppearance(source: source)
+         guard BrowserAvailabilitySettings.isEnabled() else {
+             NSWorkspace.shared.open(url)
+@@ -101,6 +106,7 @@
+ 
+     @MainActor
+     static func presentNativePricingPreview() {
++        guard AccountCatalogSection.isAvailable else { return }
+         NativePricingWindowController.shared.show()
+     }
+ 
+--- a/Sources/App/CmuxHelpCommands.swift
++++ b/Sources/App/CmuxHelpCommands.swift
+@@ -1,3 +1,4 @@
++import CmuxSettings
+ import AppKit
+ import CmuxFeedback
+ import SwiftUI
+@@ -11,10 +12,11 @@
+ 
+             Divider()
+ 
+-            Button(String(localized: "cloud.diagnostics.menu", defaultValue: "Cloud Diagnostics…")) {
+-                AppDelegate.shared?.showCloudDiagnostics()
++            if AccountCatalogSection.isAvailable {
++                Button(String(localized: "cloud.diagnostics.menu", defaultValue: "Cloud Diagnostics…")) {
++                    AppDelegate.shared?.showCloudDiagnostics()
++                }
+             }
+-
+             splitCommandButton(title: String(localized: "sidebar.help.sendFeedback", defaultValue: "Send Feedback"), shortcut: menuShortcut(for: .sendFeedback)) {
+                 presentFeedbackFromHelpMenu()
+             }
+@@ -33,15 +35,17 @@
+                 }
+             }
+             #if DEBUG
+-            Button(String(localized: "menu.help.previewNativePricing", defaultValue: "Preview Native Pro Pricing…")) {
+-                ProUpgradePresenter.presentNativePricingPreview()
+-            }
+-            Button(String(localized: "debug.menu.cloudSidebarSpacingLab", defaultValue: "Cloud Sidebar Spacing Lab…")) {
+-                AppDelegate.shared?.debugWindowsCoordinator.cloudSidebarDebugLabController.show()
+-            }
+-            cloudWelcomeDebugMenuItems
+-            Button(String(localized: "menu.help.showProWelcomeChecklist", defaultValue: "Show Pro Welcome Checklist…")) {
+-                ProWelcomeChecklistPresenter.present()
++            if AccountCatalogSection.isAvailable {
++                Button(String(localized: "menu.help.previewNativePricing", defaultValue: "Preview Native Pro Pricing…")) {
++                    ProUpgradePresenter.presentNativePricingPreview()
++                }
++                Button(String(localized: "debug.menu.cloudSidebarSpacingLab", defaultValue: "Cloud Sidebar Spacing Lab…")) {
++                    AppDelegate.shared?.debugWindowsCoordinator.cloudSidebarDebugLabController.show()
++                }
++                cloudWelcomeDebugMenuItems
++                Button(String(localized: "menu.help.showProWelcomeChecklist", defaultValue: "Show Pro Welcome Checklist…")) {
++                    ProWelcomeChecklistPresenter.present()
++                }
+             }
+             Button(String(localized: "menu.help.featureFlags", defaultValue: "Feature Flags…")) {
+                 InternalFlagsPresenter.present()
+--- a/Sources/ContentView.swift
++++ b/Sources/ContentView.swift
+@@ -7929,7 +7929,9 @@
+                 when: { !$0.bool(CommandPaletteContextKeys.mobileRemoteControlManagedByPolicy) }
+             )
+         )
+-        contributions.append(contentsOf: Self.commandPaletteAuthCommandContributions() + Self.commandPaletteProCommandContributions())
++        if AccountCatalogSection.isAvailable {
++            contributions.append(contentsOf: Self.commandPaletteAuthCommandContributions() + Self.commandPaletteProCommandContributions())
++        }
+         contributions.append(
+             CommandPaletteCommandContribution(
+                 commandId: "palette.makeDefaultTerminal",
+--- a/Sources/Cloud/CloudWelcomeWindowController.swift
++++ b/Sources/Cloud/CloudWelcomeWindowController.swift
+@@ -117,6 +117,7 @@
+     /// Presents at launch when it applies, and marks it seen on the way so a
+     /// quit or crash while it is open does not show it again.
+     func presentIfNeeded(over parent: NSWindow?) {
++        guard AccountCatalogSection.isAvailable else { return }
+         let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+         let environment = ProcessInfo.processInfo.environment
+         #if DEBUG
+--- a/Sources/cmuxApp.swift
++++ b/Sources/cmuxApp.swift
+@@ -678,8 +678,10 @@
+                     Button("Background Debug…") {
+                         BackgroundDebugWindowController.shared.show()
+                     }
+-                    Button("Pro Badge Style…") {
+-                        ProBadgeDebugWindowController.shared.show()
++                    if AccountCatalogSection.isAvailable {
++                        Button("Pro Badge Style…") {
++                            ProBadgeDebugWindowController.shared.show()
++                        }
+                     }
+                     Button(
+                         String(
+@@ -692,39 +694,41 @@
+                     Button("Browser Import Hint Debug…") {
+                         BrowserImportHintDebugWindowController.shared.show()
+                     }
+-                    Button("Cloud Tree Style Gallery…") {
+-                        CloudTreeStyleGalleryWindowController.shared.show()
+-                    }
+-                    Button(String(localized: "debug.menu.cloudSidebarSpacingLab", defaultValue: "Cloud Sidebar Spacing Lab…")) {
+-                        AppDelegate.shared?.debugWindowsCoordinator.cloudSidebarDebugLabController.show()
+-                    }
+-                    Menu("Cloud Terminal Error Style") {
+-                        Button("Preview in Selected Terminal") {
+-                            guard let workspace = activeTabManager.selectedWorkspace,
+-                                  let panelID = workspace.focusedPanelId,
+-                                  workspace.terminalPanel(for: panelID) != nil else { return }
+-                            let failure = CloudPaneCreationFailure(
+-                                machine: .cloud("preview"),
+-                                error: CmuxTuiSurfaceProvider.ProviderError.stateUnavailable("preview")
+-                            )
+-                            workspace.setCloudMaterializationFailure(
+-                                surfaceID: panelID,
+-                                detail: failure.errorText,
+-                                reference: "Design preview"
+-                            )
+-                        }
+-                        Divider()
+-                        Button("Compact") {
+-                            UserDefaults.standard.set("compact", forKey: "cloudPaneFailurePrototypeStyle")
+-                        }
+-                        Button("Compact + 1px Border") {
+-                            UserDefaults.standard.set("compact-bordered", forKey: "cloudPaneFailurePrototypeStyle")
+-                        }
+-                        Button("Dialog") {
+-                            UserDefaults.standard.set("dialog", forKey: "cloudPaneFailurePrototypeStyle")
+-                        }
+-                        Button("Inline") {
+-                            UserDefaults.standard.set("inline", forKey: "cloudPaneFailurePrototypeStyle")
++                    if AccountCatalogSection.isAvailable {
++                        Button("Cloud Tree Style Gallery…") {
++                            CloudTreeStyleGalleryWindowController.shared.show()
++                        }
++                        Button(String(localized: "debug.menu.cloudSidebarSpacingLab", defaultValue: "Cloud Sidebar Spacing Lab…")) {
++                            AppDelegate.shared?.debugWindowsCoordinator.cloudSidebarDebugLabController.show()
++                        }
++                        Menu("Cloud Terminal Error Style") {
++                            Button("Preview in Selected Terminal") {
++                                guard let workspace = activeTabManager.selectedWorkspace,
++                                      let panelID = workspace.focusedPanelId,
++                                      workspace.terminalPanel(for: panelID) != nil else { return }
++                                let failure = CloudPaneCreationFailure(
++                                    machine: .cloud("preview"),
++                                    error: CmuxTuiSurfaceProvider.ProviderError.stateUnavailable("preview")
++                                )
++                                workspace.setCloudMaterializationFailure(
++                                    surfaceID: panelID,
++                                    detail: failure.errorText,
++                                    reference: "Design preview"
++                                )
++                            }
++                            Divider()
++                            Button("Compact") {
++                                UserDefaults.standard.set("compact", forKey: "cloudPaneFailurePrototypeStyle")
++                            }
++                            Button("Compact + 1px Border") {
++                                UserDefaults.standard.set("compact-bordered", forKey: "cloudPaneFailurePrototypeStyle")
++                            }
++                            Button("Dialog") {
++                                UserDefaults.standard.set("dialog", forKey: "cloudPaneFailurePrototypeStyle")
++                            }
++                            Button("Inline") {
++                                UserDefaults.standard.set("inline", forKey: "cloudPaneFailurePrototypeStyle")
++                            }
+                         }
+                     }
+                     Button(
+@@ -1996,8 +2000,10 @@
+                         Button("Menu Bar Extra Debug…") {
+                             MenuBarExtraDebugWindowController.shared.show()
+                         }
+-                        Button(String(localized: "debug.menu.cloudSidebarSpacingLab", defaultValue: "Cloud Sidebar Spacing Lab…")) {
+-                            AppDelegate.shared?.debugWindowsCoordinator.cloudSidebarDebugLabController.show()
++                        if AccountCatalogSection.isAvailable {
++                            Button(String(localized: "debug.menu.cloudSidebarSpacingLab", defaultValue: "Cloud Sidebar Spacing Lab…")) {
++                                AppDelegate.shared?.debugWindowsCoordinator.cloudSidebarDebugLabController.show()
++                            }
+                         }
+                         Button(
+                             String(
+--- a/Packages/macOS/CmuxSettingsUI/Sources/CmuxSettingsUI/Navigation/SettingsSectionID+Compatibility.swift
++++ b/Packages/macOS/CmuxSettingsUI/Sources/CmuxSettingsUI/Navigation/SettingsSectionID+Compatibility.swift
+@@ -1,6 +1,13 @@
++import CmuxSettings
+ import Foundation
+ 
+ extension SettingsSectionID {
++    static var defaultLandingSection: Self { AccountCatalogSection.isAvailable ? .account : .app }
++
++    var availableDestination: Self {
++        !AccountCatalogSection.isAvailable && [Self.account, .cloudMachines, .computers].contains(self) ? .app : self
++    }
++
+     /// Scroll anchors that pointed at Devices before it became its own
+     /// section: the old Computers pairing row, and the subsection it was
+     /// nested as under Mobile. Persisted navigation targets and older
+@@ -19,8 +26,10 @@
+     /// on the Devices header whichever section it was posted for.
+     func navigationDestination(providedAnchor: String?) -> (section: SettingsSectionID, anchorID: String) {
+         if let providedAnchor, Self.legacyDevicesAnchorIDs.contains(providedAnchor) {
+-            return (.computers, "section:\(Self.computers.rawValue)")
++            let target = Self.computers.availableDestination
++            return (target, "section:\(target.rawValue)")
+         }
++        if availableDestination != self { return (.app, "section:\(Self.app.rawValue)") }
+         return (self, providedAnchor ?? "section:\(rawValue)")
+     }
+ 
+--- a/Packages/macOS/CmuxSettingsUI/Sources/CmuxSettingsUI/Scene/SettingsWindowScene.swift
++++ b/Packages/macOS/CmuxSettingsUI/Sources/CmuxSettingsUI/Scene/SettingsWindowScene.swift
+@@ -40,6 +40,7 @@
+     ) {
+         self.runtime = runtime
+         self.searchIndex = runtime.searchIndex
++        let initialSection = initialSection?.availableDestination
+         self.initialSection = initialSection
+         _pendingInitialSection = State(initialValue: initialSection)
+         _searchQuery = State(initialValue: SettingsSearchQuery(index: runtime.searchIndex))
+@@ -48,7 +49,7 @@
+         // that pass runs inside `NSWindow(contentViewController:)`.
+         let defaults = UserDefaults.standard
+         let restoredSection = defaults.string(forKey: Self.selectedSectionDefaultsKey)
+-            .flatMap(SettingsSectionID.init(rawValue:)) ?? .account
++            .flatMap(SettingsSectionID.init(rawValue:))?.availableDestination ?? .defaultLandingSection
+         let cloudAvailable = !ManagedDevicePolicy().isEnforced(.disableCloud)
+             && runtime.hostActions.isCloudMachinesAvailable
+         _mountModel = State(initialValue: mountModel ?? SettingsSectionMountModel(
+@@ -86,8 +87,8 @@
+     // sibling hits inside one section must each be selectable.
+     // @AppStorage (not @SceneStorage): the window is AppKit-hosted, so
+     // there is no SwiftUI scene to store into (cmux issue #7777).
+-    @AppStorage(SettingsWindowRoot.selectedSectionDefaultsKey) private var selectedSectionRaw: String = SettingsSectionID.account.rawValue
+-    @AppStorage("selectedSettingsSidebarEntry") private var selectedSidebarEntryID: String = "section:\(SettingsSectionID.account.rawValue)"
++    @AppStorage(SettingsWindowRoot.selectedSectionDefaultsKey) private var selectedSectionRaw: String = SettingsSectionID.defaultLandingSection.rawValue
++    @AppStorage("selectedSettingsSidebarEntry") private var selectedSidebarEntryID: String = "section:\(SettingsSectionID.defaultLandingSection.rawValue)"
+     // Legacy `SettingsRootView` binds `NavigationSplitView`'s
+     // `columnVisibility` so the user can collapse the sidebar via the
+     // toolbar button (or the SidebarCommands menu) and have that state
+@@ -133,7 +134,7 @@
+     /// defaulting to ``SettingsSectionID/account`` when the stored value
+     /// is unrecognized (e.g., after dropping a case).
+     var selectedSection: SettingsSectionID {
+-        SettingsSectionID(rawValue: selectedSectionRaw) ?? .account
++        SettingsSectionID(rawValue: selectedSectionRaw)?.availableDestination ?? .defaultLandingSection
+     }
+     /// The section whose pane the detail shows.
+     var activeSection: SettingsSectionID {
+@@ -251,7 +252,7 @@
+             _ = mountModel.skip(.cloudMachines)
+         }
+         if !isCloudSectionAvailable && selectedSection == .cloudMachines {
+-            navigate(to: .account)
++            navigate(to: .defaultLandingSection)
+         }
+     }
+ 
+@@ -350,12 +351,12 @@
+     private func parentSection(for entryID: String) -> SettingsSectionID {
+         if entryID.hasPrefix("section:") {
+             let raw = String(entryID.dropFirst("section:".count))
+-            return SettingsSectionID(rawValue: raw) ?? .account
++            return SettingsSectionID(rawValue: raw)?.availableDestination ?? .defaultLandingSection
+         }
+         if let entry = searchIndex.entries.first(where: { $0.id == entryID }) {
+             if case .setting(let parent) = entry.kind { return parent }
+         }
+-        return .account
++        return .defaultLandingSection
+     }
+ 
+     @ViewBuilder
+--- a/Packages/macOS/CmuxSettingsUI/Sources/CmuxSettingsUI/Scene/SettingsWindowScene+Sections.swift
++++ b/Packages/macOS/CmuxSettingsUI/Sources/CmuxSettingsUI/Scene/SettingsWindowScene+Sections.swift
+@@ -1,3 +1,4 @@
++import CmuxSettings
+ import SwiftUI
+ 
+ /// The settings detail stack, split out of `SettingsWindowScene.swift`.
+@@ -9,7 +10,7 @@
+     /// eager while unavailable: it renders nothing, so a placeholder would
+     /// only advertise a section the sidebar hides.
+     static func mountOrder(cloudAvailable: Bool) -> [SettingsSectionID] {
+-        SettingsSectionMountModel.displayOrder.filter { $0 != .cloudMachines || cloudAvailable }
++        SettingsSectionMountModel.displayOrder.filter { $0.availableDestination == $0 && ($0 != .cloudMachines || cloudAvailable) }
+     }
+ 
+     func anchorID(for section: SettingsSectionID) -> String {
+@@ -23,14 +24,15 @@
+         // Cloud, Devices, Networking, the sidebar sections, Beta Features,
+         // Automation, Computer Use, Browser (with embedded Import), Global
+         // Hotkey, Keyboard Shortcuts, Workspace Colors, cmux.json, Reset.
+-        slot(.account, proxy: proxy) {
+-            AccountSection(
+-                defaultsStore: defaultsStore,
+-                catalog: catalog,
+-                accountFlow: accountFlow
+-            )
+-        }
+-
++        if AccountCatalogSection.isAvailable {
++            slot(.account, proxy: proxy) {
++                AccountSection(
++                    defaultsStore: defaultsStore,
++                    catalog: catalog,
++                    accountFlow: accountFlow
++                )
++            }
++        }
+         slot(.app, proxy: proxy) {
+             AppSection(
+                 defaultsStore: defaultsStore,
+@@ -80,10 +82,11 @@
+             }
+         }
+ 
+-        slot(.computers, proxy: proxy) {
+-            ComputersSection(hostActions: hostActions, defaultsStore: defaultsStore, catalog: catalog)
+-        }
+-
++        if AccountCatalogSection.isAvailable {
++            slot(.computers, proxy: proxy) {
++                ComputersSection(hostActions: hostActions, defaultsStore: defaultsStore, catalog: catalog)
++            }
++        }
+         slot(.networking, proxy: proxy) {
+             IrohNetworkingSection(hostActions: hostActions)
+         }
+--- a/Packages/macOS/CmuxSettingsUI/Sources/CmuxSettingsUI/Scene/SettingsSidebarList.swift
++++ b/Packages/macOS/CmuxSettingsUI/Sources/CmuxSettingsUI/Scene/SettingsSidebarList.swift
+@@ -1,3 +1,4 @@
++import CmuxSettings
+ import SwiftUI
+ 
+ /// The settings window's sidebar: grouped browse categories, or the flat
+@@ -57,6 +58,16 @@
+     }
+ 
+     private func isEntryVisible(_ entry: SettingsSearchIndex.Entry) -> Bool {
++        if !AccountCatalogSection.isAvailable {
++            switch entry.kind {
++            case .section:
++                if let section = SettingsSectionID(rawValue: String(entry.id.dropFirst("section:".count))),
++                   section.availableDestination != section { return false }
++            case .setting(let parent):
++                if parent.availableDestination != parent { return false }
++                if entry.id == "setting:sidebarAppearance:show-cloud-device-icons" || entry.id == "setting:mobile:pairDevice" { return false }
++            }
++        }
+         guard !isCloudSectionAvailable else { return true }
+         switch entry.kind {
+         case .section:
+--- a/Packages/macOS/CmuxSettingsUI/Sources/CmuxSettingsUI/Sections/SidebarSection.swift
++++ b/Packages/macOS/CmuxSettingsUI/Sources/CmuxSettingsUI/Sections/SidebarSection.swift
+@@ -394,18 +394,19 @@
+             .disabled(hideAll.current)
+             SettingsCardDivider()
+ 
+-            SettingsCardRow(
+-                configurationReview: .json("sidebar.showCloudDeviceIcons"),
+-                String(localized: "settings.app.showCloudDeviceIcons", defaultValue: "Show Cloud and Device Icons in Sidebar"),
+-                subtitle: String(localized: "settings.app.showCloudDeviceIcons.subtitle", defaultValue: "Display the cloud machine or device icon independently of Git branch and directory details.")
+-            ) {
+-                Toggle("", isOn: Binding(get: { showCloudDeviceIcons.current }, set: { showCloudDeviceIcons.set($0) }))
+-                    .labelsHidden()
+-                    .controlSize(.small)
+-            }
+-            .disabled(hideAll.current)
+-            SettingsCardDivider()
+-
++            if AccountCatalogSection.isAvailable {
++                SettingsCardRow(
++                    configurationReview: .json("sidebar.showCloudDeviceIcons"),
++                    String(localized: "settings.app.showCloudDeviceIcons", defaultValue: "Show Cloud and Device Icons in Sidebar"),
++                    subtitle: String(localized: "settings.app.showCloudDeviceIcons.subtitle", defaultValue: "Display the cloud machine or device icon independently of Git branch and directory details.")
++                ) {
++                    Toggle("", isOn: Binding(get: { showCloudDeviceIcons.current }, set: { showCloudDeviceIcons.set($0) }))
++                        .labelsHidden()
++                        .controlSize(.small)
++                }
++                .disabled(hideAll.current)
++                SettingsCardDivider()
++            }
+             SettingsCardRow(
+                 configurationReview: .json("sidebar.showPullRequests"),
+                 String(localized: "settings.app.showPullRequests", defaultValue: "Show Pull Requests in Sidebar"),
+--- a/Packages/macOS/CmuxSettingsUI/Sources/CmuxSettingsUI/Sections/MobileSection.swift
++++ b/Packages/macOS/CmuxSettingsUI/Sources/CmuxSettingsUI/Sections/MobileSection.swift
+@@ -105,8 +105,10 @@
+                 phonePushHideContentRow
+                 SettingsCardDivider()
+                 Group {
+-                    pairDeviceRow
+-                    SettingsCardDivider()
++                    if AccountCatalogSection.isAvailable {
++                        pairDeviceRow
++                        SettingsCardDivider()
++                    }
+                     portRow
+                     boundPortStatusRow
+                     SettingsCardDivider()
+--- a/Sources/CommandPalette/CommandPaletteSettingsToggle.swift
++++ b/Sources/CommandPalette/CommandPaletteSettingsToggle.swift
+@@ -710,7 +710,7 @@
+                 keywords: ["sidebar.showCloudDeviceIcons", "sidebar", "cloud", "device", "computer", "icon", "remote"],
+                 defaultValue: SidebarWorkspaceDetailDefaults.showCloudDeviceIcons,
+                 defaultsKey: SidebarWorkspaceDetailDefaults.showCloudDeviceIconsKey,
+-                isAvailable: sidebarDetailsAvailable
++                isAvailable: { AccountCatalogSection.isAvailable && sidebarDetailsAvailable($0) }
+             ),
+             CommandPaletteSettingToggleDescriptor(
+                 commandId: commandIdPrefix + "showPullRequestsInSidebar",
+--- a/Packages/macOS/CmuxSettings/Sources/CmuxSettings/Values/ShortcutAction+SettingsVisibleActions.swift
++++ b/Packages/macOS/CmuxSettings/Sources/CmuxSettings/Values/ShortcutAction+SettingsVisibleActions.swift
+@@ -3,7 +3,14 @@
+     /// Actions shown in the Keyboard Shortcuts settings section, in display order.
+     static var settingsVisibleActions: [ShortcutAction] {
+         orderedSettingsVisibleActions(
+-            from: allCases.filter { $0 != .showHideAllWindows }
++            from: allCases.filter { action in
++                switch action {
++                case .showHideAllWindows: return false
++                case .newCloudMachine, .newCloudWorkspace, .switchRightSidebarToMachines, .openTeamPicker:
++                    return AccountCatalogSection.isAvailable
++                default: return true
++                }
++            }
+         )
+     }
+ }
+--- a/Packages/macOS/CmuxSettingsUI/Sources/CmuxSettingsUI/Navigation/CuratedSettingEntry+Default.swift
++++ b/Packages/macOS/CmuxSettingsUI/Sources/CmuxSettingsUI/Navigation/CuratedSettingEntry+Default.swift
+@@ -596,8 +596,7 @@
+     }
+ 
+     private static var keyboardShortcutActionSynonyms: String {
+-        ShortcutAction.allCases
+-            .filter { $0 != .showHideAllWindows }
++        ShortcutAction.settingsVisibleActions
+             .map(\.displayName)
+             .joined(separator: " ")
+     }
+--- a/Sources/ProWelcomeChecklist.swift
++++ b/Sources/ProWelcomeChecklist.swift
+@@ -1,3 +1,4 @@
++import CmuxSettings
+ import CmuxFoundation
+ import CmuxCloud
+ import AppKit
+@@ -217,7 +218,7 @@
+     static func canPresentAutomatically(
+         defaults: UserDefaults = .standard
+     ) -> Bool {
+-        !defaults.bool(forKey: seenDefaultsKey)
++        AccountCatalogSection.isAvailable && !defaults.bool(forKey: seenDefaultsKey)
+     }
+ 
+     static func consumeAutomaticPresentation(
+@@ -234,6 +235,7 @@
+ 
+     @MainActor
+     static func present() {
++        guard AccountCatalogSection.isAvailable else { return }
+         ProUpgradePresenter.presentProWelcomeWeb()
+     }
+ 
+--- a/Sources/AppDelegate.swift
++++ b/Sources/AppDelegate.swift
+@@ -17962,6 +17962,12 @@
+     }
+ 
+     func matchConfiguredShortcut(event: NSEvent, action: KeyboardShortcutSettings.Action) -> Bool {
++        if !AccountCatalogSection.isAvailable {
++            switch action {
++            case .newCloudMachine, .newCloudWorkspace, .switchRightSidebarToMachines, .openTeamPicker: return false
++            default: break
++            }
++        }
+         if !shortcutWhenClauseAllows(action: action, event: event) { return false }
+         return matchConfiguredShortcut(event: event, shortcut: KeyboardShortcutSettings.shortcut(for: action))
+     }

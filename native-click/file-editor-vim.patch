@@ -1,0 +1,255 @@
+--- a/Sources/Panels/FilePreviewTextEditor.swift
++++ b/Sources/Panels/FilePreviewTextEditor.swift
+@@ -36,6 +36,7 @@
+     /// Absolute path used only to resolve a highlight.js language.
+     var filePath: String = ""
+ 
++    @Environment(\.fileEditorVim) private var vim
+     @LiveSetting(\.fileEditor.syntaxHighlighting) private var syntaxHighlighting
+     @LiveSetting(\.fileEditor.lineNumbers) private var lineNumbers
+     @LiveSetting(\.fileEditor.indentGuides) private var indentGuides
+@@ -60,6 +61,7 @@
+         scrollView.drawsBackground = drawsBackground
+ 
+         let textView = SavingTextView.makeFilePreviewTextView()
++        textView.vim = vim
+         textView.panel = panel
+         textView.delegate = context.coordinator
+         textView.onPreviewFontDidChange = { [weak coordinator = context.coordinator, weak textView] in
+@@ -118,6 +120,7 @@
+         guard let textView = scrollView.documentView as? SavingTextView else { return }
+         context.coordinator.panel = panel
+         context.coordinator.panelIdentity = panelIdentity
++        textView.vim = vim
+         textView.panel = panel
+         textView.applyFilePreviewTextEditorInsets()
+         textView.applyFilePreviewWordWrap(wordWrap, scrollView: scrollView)
+@@ -422,6 +425,18 @@
+ 
+ 
+ final class SavingTextView: NSTextView {
++    weak var vim: FileEditorVim?
++
++    override func keyDown(with event: NSEvent) {
++        if vim?.handle(event, in: self, save: { [weak self] in _ = self?.panel?.saveTextContent() }) == true { return }
++        super.keyDown(with: event)
++    }
++
++    override func mouseDown(with event: NSEvent) {
++        if let vim, vim.mode != .insert { vim.reset() }
++        super.mouseDown(with: event)
++    }
++
+     private static let defaultPreviewFontSize: CGFloat = 13
+     private static let minimumPreviewFontSize: CGFloat = 8
+     private static let maximumPreviewFontSize: CGFloat = 36
+@@ -485,6 +500,7 @@
+     override func resignFirstResponder() -> Bool {
+         let didResign = super.resignFirstResponder()
+         if didResign {
++            vim?.cancelPending()
+             clearPendingShortcutChordPrefixes()
+         }
+         return didResign
+--- a/Sources/Panels/FilePreviewPanel.swift
++++ b/Sources/Panels/FilePreviewPanel.swift
+@@ -1928,6 +1928,8 @@
+                     wordWrap: fileEditorWordWrap,
+                     filePath: panel.filePath
+                 )
++                .modifier(FileEditorVimStatus())
++                .id(panel.id)
+                 .opacity(panel.documentPreview == nil ? 1 : 0)
+                 .allowsHitTesting(panel.documentPreview == nil)
+                 .accessibilityHidden(panel.documentPreview != nil)
+--- a/Sources/Panels/MarkdownPanelView.swift
++++ b/Sources/Panels/MarkdownPanelView.swift
+@@ -106,6 +106,8 @@
+                     wordWrap: fileEditorWordWrap,
+                     filePath: panel.filePath
+                 )
++                .modifier(FileEditorVimStatus())
++                .id(panel.id)
+                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+             }
+ 
+--- a/Packages/macOS/CmuxSettingsUI/Sources/CmuxSettingsUI/Sections/AppSection.swift
++++ b/Packages/macOS/CmuxSettingsUI/Sources/CmuxSettingsUI/Sections/AppSection.swift
+@@ -535,6 +535,9 @@
+             }
+             SettingsCardDivider()
+ 
++            FileEditorVimSettingRow()
++            SettingsCardDivider()
++
+             // File Editor Word Wrap
+             SettingsCardRow(
+                 configurationReview: .json("fileEditor.wordWrap"),
+@@ -1007,3 +1010,22 @@
+     }
+ 
+ }
++
++private struct FileEditorVimSettingRow: View {
++    @AppStorage("fileEditor.vimMode") private var enabled = false
++
++    var body: some View {
++        SettingsCardRow(
++            configurationReview: .settingsOnly,
++            searchAnchorID: "setting:app:file-editor-vim-mode",
++            String(localized: "settings.app.fileEditorVimMode", defaultValue: "File Editor Vim Mode"),
++            subtitle: String(localized: "settings.app.fileEditorVimMode.subtitle", defaultValue: "Use Vim keys in the file editor. Press i to type and Esc to return to Normal mode.")
++        ) {
++            Toggle("", isOn: $enabled)
++                .labelsHidden()
++                .controlSize(.small)
++                .accessibilityLabel(String(localized: "settings.app.fileEditorVimMode", defaultValue: "File Editor Vim Mode"))
++                .accessibilityIdentifier("SettingsFileEditorVimModeToggle")
++        }
++    }
++}
+--- a/Packages/macOS/CmuxSettingsUI/Sources/CmuxSettingsUI/Navigation/CuratedSettingEntry+Default.swift
++++ b/Packages/macOS/CmuxSettingsUI/Sources/CmuxSettingsUI/Navigation/CuratedSettingEntry+Default.swift
+@@ -81,6 +81,7 @@
+             .init(section: .app, id: "preferred-editor", title: String(localized: "settings.app.preferredEditor", defaultValue: "Open Files With"), synonyms: "Open Files With app.preferredEditor editor open file code vscode visual studio zed sublime subl cursor"),
+             .init(section: .app, id: "supported-file-previews", title: String(localized: "settings.app.openSupportedFilesInCmux", defaultValue: "Open Supported Files in cmux"), synonyms: "Open Supported Files in cmux app.openSupportedFilesInCmux cmd click file preview pdf image video audio quicklook quick look editor external"),
+             .init(section: .app, id: "markdown-viewer", title: String(localized: "settings.app.openMarkdownInCmuxViewer", defaultValue: "Open Markdown in cmux Viewer"), synonyms: "Open Markdown in cmux Viewer app.openMarkdownInCmuxViewer md markdown mdx viewer preview readme"),
++            .init(section: .app, id: "file-editor-vim-mode", title: String(localized: "settings.app.fileEditorVimMode", defaultValue: "File Editor Vim Mode"), synonyms: "vim vi normal insert visual hjkl ファイル編集 キーバインド"),
+             .init(section: .app, id: "file-editor-word-wrap", title: String(localized: "settings.app.fileEditorWordWrap", defaultValue: "File Editor Word Wrap"), synonyms: "fileEditor.wordWrap " + String(localized: "settings.search.fileEditor.wordWrap", defaultValue: "file editor word wrap soft wrap reflow lines text horizontal scroll preview")),
+             .init(
+                 section: .app,
+--- a/Sources/SettingsSearchIndex.swift
++++ b/Sources/SettingsSearchIndex.swift
+@@ -37,6 +37,7 @@
+         setting(.app, "markdown-font-size", String(localized: "settings.app.markdownFontSize", defaultValue: "Markdown Viewer Font Size"), "md markdown viewer font size points zoom scale text bigger smaller"),
+         setting(.app, "markdown-font-family", String(localized: "settings.app.markdownFontFamily", defaultValue: "Markdown Viewer Font"), "markdown.fontFamily md markdown viewer font font-family family typeface system stack custom"),
+         setting(.app, "markdown-max-width", String(localized: "settings.app.markdownMaxWidth", defaultValue: "Markdown Viewer Max Width"), "markdown.maxWidth md markdown viewer width column reading line length pixels px"),
++        setting(.app, "file-editor-vim-mode", String(localized: "settings.app.fileEditorVimMode", defaultValue: "File Editor Vim Mode"), "vim vi normal insert visual hjkl ファイル編集 キーバインド"),
+         setting(.app, "file-editor-word-wrap", String(localized: "settings.app.fileEditorWordWrap", defaultValue: "File Editor Word Wrap"), "fileEditor.wordWrap " + String(localized: "settings.search.fileEditor.wordWrap", defaultValue: "file editor word wrap soft wrap reflow lines text horizontal scroll preview")),
+         setting(.app, "file-editor-syntax-highlighting", String(localized: "settings.app.fileEditorSyntaxHighlighting", defaultValue: "File Editor Syntax Highlighting"), "fileEditor.syntaxHighlighting " + String(localized: "settings.search.fileEditor.syntaxHighlighting", defaultValue: "syntax highlight colors tokens code")),
+         setting(.app, "file-editor-line-numbers", String(localized: "settings.app.fileEditorLineNumbers", defaultValue: "File Editor Line Numbers"), "fileEditor.lineNumbers " + String(localized: "settings.search.fileEditor.lineNumbers", defaultValue: "gutter line numbers")),
+--- a/Resources/Localizable.xcstrings
++++ b/Resources/Localizable.xcstrings
+@@ -298862,6 +298862,122 @@
+         }
+       }
+     },
++    "settings.app.fileEditorVimMode" : {
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "File Editor Vim Mode"
++          }
++        },
++        "ja" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "ファイルエディタの Vim モード"
++          }
++        },
++        "de" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Vim-Modus im Dateieditor"
++          }
++        },
++        "fr" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Mode Vim de l’éditeur de fichiers"
++          }
++        },
++        "ar" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "وضع Vim في محرر الملفات"
++          }
++        },
++        "es" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Modo Vim del editor de archivos"
++          }
++        },
++        "zh-Hant" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "檔案編輯器 Vim 模式"
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "文件编辑器 Vim 模式"
++          }
++        },
++        "ko" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "파일 편집기 Vim 모드"
++          }
++        }
++      }
++    },
++    "settings.app.fileEditorVimMode.subtitle" : {
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Use Vim keys in the file editor. Press i to type and Esc to return to Normal mode."
++          }
++        },
++        "ja" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Vim のキー操作でファイルを編集します。i で入力を始め、Esc でノーマルモードに戻ります。"
++          }
++        },
++        "de" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Vim-Tasten im Dateieditor verwenden. Mit i Text eingeben und mit Esc zum Normalmodus zurückkehren."
++          }
++        },
++        "fr" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Utilisez les touches Vim dans l’éditeur. Appuyez sur i pour saisir du texte et sur Échap pour revenir au mode normal."
++          }
++        },
++        "ar" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "استخدم مفاتيح Vim في محرر الملفات. اضغط على i للكتابة وعلى Esc للعودة إلى الوضع العادي."
++          }
++        },
++        "es" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Usa las teclas de Vim en el editor. Pulsa i para escribir y Esc para volver al modo normal."
++          }
++        },
++        "zh-Hant" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "在檔案編輯器中使用 Vim 按鍵。按 i 輸入文字，按 Esc 返回一般模式。"
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "在文件编辑器中使用 Vim 按键。按 i 输入文本，按 Esc 返回普通模式。"
++          }
++        },
++        "ko" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "파일 편집기에서 Vim 키를 사용합니다. i로 입력하고 Esc로 일반 모드로 돌아갑니다."
++          }
++        }
++      }
++    },
+     "settings.app.fileEditorWordWrap": {
+       "extractionState": "manual",
+       "localizations": {

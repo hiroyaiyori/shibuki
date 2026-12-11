@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""Check the new server and its history/worktree tokens in a disposable repository."""
+from contextlib import contextmanager
+import http.client
+import json
+import os
+from pathlib import Path
+from urllib.parse import urlencode
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def read(port, route, body=None, view=None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=50 if route == "/api/git/fetch" else 15)
+    try:
+        headers = {"X-Nmux-View": view} if view else {}
+        if body is None:
+            conn.request("GET", route, headers=headers)
+        else:
+            conn.request("POST", route, json.dumps(body), {**headers, "Content-Type": "application/json", "X-Git-Graph-Action": "1"})
+        response = conn.getresponse()
+        if response.status != 200:
+            raise RuntimeError(f"{route} returned {response.status}: {response.read(1024).decode(errors='replace')}")
+        return json.loads(response.read())
+    finally:
+        conn.close()
+
+
+@contextmanager
+def running(executable, repo, directory, env):
+    log = directory / "server.log"
+    with log.open("w") as output:
+        proc = subprocess.Popen([executable, "--no-open", str(repo)], cwd=directory, env=env,
+                                stdin=subprocess.DEVNULL, stdout=output, stderr=output, start_new_session=True)
+    try:
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline and proc.poll() is None:
+            match = re.search(r" on http://127\.0\.0\.1:(\d+)\s", log.read_text(errors="replace"))
+            if match:
+                break
+            time.sleep(.1)
+        else:
+            raise RuntimeError("gg did not start: " + log.read_text(errors="replace")[-500:])
+        yield int(match.group(1))
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        proc.wait(timeout=5)
+
+
+def verify(executable, root):
+    repo = root / "repo"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    git = ["git", "-C", str(repo), "-c", "user.name=gg", "-c", "user.email=gg@example.invalid",
+           "-c", "commit.gpgSign=false", "-c", "tag.gpgSign=false"]
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "verify gg"], check=True)
+    env = dict(os.environ, HOST="127.0.0.1")
+    env.pop("GIT_GRAPH_REPOSITORIES_FILE", None)
+    env.pop("PORT", None)
+    for key in ("GIT_GRAPH_CONTAINER", "GIT_GRAPH_VIEW_TOKEN", "GIT_GRAPH_CONTAINER_REPOSITORIES"):
+        env.pop(key, None)
+    with running(executable, repo, root, env) as port:
+        status = read(port, "/api/status")
+        if not (status.get("liveHistory") and status.get("fetchOnReload") and status.get("fullContainerGraph")):
+            raise RuntimeError("gg lacks live history, fetch on reload, or container support")
+        before = read(port, "/api/git/revision?repo=")
+        (repo / "change.txt").write_text("edit\n")
+        after = read(port, "/api/git/revision?repo=")
+        if before["worktree"] == after["worktree"] or before["history"] != after["history"]:
+            raise RuntimeError("gg did not detect a working-tree edit independently of history")
+        subprocess.run([*git, "tag", "test-ref"], check=True)
+        if read(port, "/api/git/revision?repo=")["history"] == before["history"]:
+            raise RuntimeError("gg did not detect the new tag")
+        remote = root / "publisher"
+        subprocess.run(["git", "clone", "-q", str(repo), str(remote)], check=True)
+        subprocess.run([*git, "remote", "add", "origin", str(remote)], check=True)
+        subprocess.run([*git, "-C", str(remote), "commit", "-q", "--allow-empty", "-m", "remote-only"], check=True)
+        subprocess.run([*git, "-C", str(remote), "tag", "remote-only"], check=True)
+        head = subprocess.check_output([*git, "rev-parse", "HEAD"])
+        read(port, "/api/git/fetch", {"repo": ""})
+        if (subprocess.check_output([*git, "rev-parse", "remote-only"]) == head
+                or subprocess.check_output([*git, "rev-parse", "HEAD"]) != head):
+            raise RuntimeError("gg did not fetch the remote tag while preserving local HEAD")
+
+    # Exercise the installed HTTP server, client bundle, and a guest-only root.
+    # The Docker interface is simulated so installing gg doesn't require a running guest.
+    guest_id, view = "c" * 64, os.urandom(24).hex()
+    guest_root = "/nmux-gg-install-check/guest-only"
+    second_guest_root = "/another project/guest-only"
+    registry = root / "repositories.json"
+    registry.write_text(json.dumps([guest_root]))
+    docker = root / "docker"
+    docker.write_text("""#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+assert args.pop(0) == 'exec'
+if args[0] == '-i': args.pop(0)
+assert args.pop(0) == '-w'
+directory = json.loads(os.environ['CHECK_GUEST_DIRS'])[args.pop(0)]
+while args[0] == '-e':
+    args.pop(0)
+    key, value = args.pop(0).split('=', 1)
+    os.environ[key] = value
+assert args.pop(0) == os.environ['GIT_GRAPH_CONTAINER']
+os.chdir(directory)
+os.execvp(args[0], args)
+""")
+    docker.chmod(0o700)
+    env.update(PATH=str(root) + os.pathsep + env["PATH"], GIT_GRAPH_CONTAINER=guest_id,
+               GIT_GRAPH_VIEW_TOKEN=view, GIT_GRAPH_CONTAINER_REPOSITORIES=str(registry),
+               CHECK_GUEST_DIRS=json.dumps({guest_root: str(repo), second_guest_root: str(remote)}))
+    with running(executable, guest_root, root, env) as port:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request("GET", "/api/git/repos")
+            response = conn.getresponse()
+            if response.status != 404:
+                raise RuntimeError("Container graph answered without its view key")
+            response.read()
+            conn.request("GET", "/?view=" + view)
+            response = conn.getresponse()
+            html = response.read()
+            if response.status != 200 or not re.search(rb'<script[^>]+src="/assets/', html):
+                raise RuntimeError("Container graph did not serve the full gg frontend")
+        finally:
+            conn.close()
+        status = read(port, "/api/status?view=" + view)
+        registry.write_text(json.dumps([guest_root, second_guest_root]))
+        choices = read(port, "/api/git/repos", view=view)["repositories"]
+        if (not status.get("containerRepositoryHistory")
+                or {(r["relativePath"], r["name"]) for r in choices} != {("", guest_root), (second_guest_root, second_guest_root)}):
+            raise RuntimeError("gg did not retain both guest repository choices")
+        selected = read(port, "/api/git/log?" + urlencode({"repo": second_guest_root, "limit": 1}), view=view)
+        if selected["commits"][0]["fullHash"] != subprocess.check_output([*git, "-C", str(remote), "rev-parse", "HEAD"], text=True).strip():
+            raise RuntimeError("gg returned history from a different guest repository")
+        commits = read(port, "/api/git/log?repo=&limit=1000", view=view)["commits"]
+        if (status.get("container") != guest_id or status.get("root") != guest_root
+                or not any("tag: remote-only" in commit["refs"] for commit in commits)):
+            raise RuntimeError("Container graph did not serve the selected guest history")
+
+
+def verify_guest(executable, temp, name, directory):
+    container = subprocess.check_output(["docker", "inspect", "--type", "container", "--format", "{{.Id}}", name],
+                                       text=True, timeout=10).strip()
+    if not re.fullmatch(r"[a-f0-9]{64}", container):
+        raise RuntimeError("Docker returned an invalid container ID")
+    root = subprocess.check_output(["docker", "exec", "-w", directory, container, "git", "rev-parse", "--show-toplevel"],
+                                   text=True, timeout=10).rstrip("\n")
+    # The same path can exist on the host and in several unrelated containers.
+    # Compare the graph with a commit independently read from this exact worktree.
+    head = subprocess.run(["docker", "exec", "-w", root, container, "git", "rev-parse", "--verify", "HEAD"],
+                          text=True, capture_output=True, timeout=10)
+    view = os.urandom(24).hex()
+    env = dict(os.environ, HOST="127.0.0.1", GIT_GRAPH_CONTAINER=container, GIT_GRAPH_VIEW_TOKEN=view)
+    env.pop("PORT", None)
+    env.pop("GIT_GRAPH_REPOSITORIES_FILE", None)
+    with running(executable, root, temp, env) as port:
+        status = read(port, "/api/status", view=view)
+        history = read(port, "/api/git/log?repo=&limit=1", view=view)
+        if (status.get("fullContainerGraph") is not True or status.get("container") != container
+                or status.get("root") != root or not isinstance(history.get("commits"), list)):
+            raise RuntimeError("gg did not return the selected container's history")
+        if head.returncode == 0:
+            commit = head.stdout.strip()
+            detail = read(port, "/api/git/commit?repo=&hash=" + commit, view=view)
+            if detail.get("fullHash") != commit:
+                raise RuntimeError("gg did not return the container's HEAD commit")
+    print(f"通常版 gg で {name} の {root} を確認しました。")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as directory:
+        if len(sys.argv) == 5 and sys.argv[2] == "--container":
+            verify_guest(sys.argv[1], Path(directory), sys.argv[3], sys.argv[4])
+        elif len(sys.argv) == 2:
+            verify(sys.argv[1], Path(directory))
+            print("Git Graph の起動・fetch・ファイル変更・コンテナ用の通常画面を確認しました。")
+        else:
+            sys.exit("usage: check-gg EXECUTABLE [--container NAME DIRECTORY]")

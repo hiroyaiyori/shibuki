@@ -1,0 +1,114 @@
+--- a/Sources/ContentView.swift
++++ b/Sources/ContentView.swift
+@@ -1727,8 +1727,8 @@
+             if devKitVerticalTabs, sidebarSelectionState.selection == .tabs {
+                 if let workspace = tabManager.selectedWorkspace {
+                     DevKitSurfaceSidebar(
+-                        workspace: workspace, sessionStore: sessionIndexStore,
++                        workspace: workspace,
+                         newTab: { tabManager.newSurface() },
+                         focus: { tabManager.focusSurface(tabId: workspace.id, surfaceId: $0) },
+                         closeTab: { tabManager.closePanelWithConfirmation(tabId: workspace.id, surfaceId: $0) }
+                     )
+@@ -2621,7 +2621,13 @@
+ 
+                 VStack(spacing: 0) {
+                     if devKitVerticalTabs {
+-                        DevKitWorkspaceStrip(tabManager: tabManager) {
++                        DevKitWorkspaceStrip(tabManager: tabManager, leftVisible: sidebarState.isVisible,
++                            rightVisible: fileExplorerState.isVisible, toggleLeft: { sidebarState.toggle() },
++                            toggleRight: {
++                                if AppDelegate.shared?.toggleRightSidebarInActiveMainWindow(preferredWindow: observedWindow) != true {
++                                    fileExplorerState.toggle()
++                                }
++                            }) {
+                             sidebarSelectionState.selection = .tabs
+                         }
+                         .padding(.top, currentIsMinimalMode && isFullScreen ? 0 : WindowChromeMetrics.appTitlebarHeight)
+--- a/Sources/RightSidebarPanelView.swift
++++ b/Sources/RightSidebarPanelView.swift
+@@ -86,6 +86,7 @@
+     }
+     @State private var focusShortcutHintMonitor = WindowScopedShortcutHintModifierMonitor(activation: .commandOnly)
+     @State private var closeShortcutHintMonitor = WindowScopedShortcutHintModifierMonitor(activation: .commandOnly)
++    @AppStorage(DevKitNavigation.preferenceKey) private var devKitNavigation = DevKitNavigation.defaultEnabled
+     @State private var hasMountedRightSidebarContent = false
+     @State private var modeBarDrag = RightSidebarModeBarDragController()
+     @State private var modeBarWidthReport = RightSidebarModeBarWidthReport()
+@@ -170,8 +171,13 @@
+                 .rightSidebarChromeBottomBorder(
+                     backgroundColor: windowAppearance.resolvedChromeBackgroundColor
+                 )
+-            contentForMode
+-                .frame(maxWidth: .infinity, maxHeight: .infinity)
++            if devKitNavigation, let workspace = tabManager.selectedWorkspace {
++                DevKitRightSidebarTools(workspace: workspace, state: fileExplorerState) {
++                    contentForMode
++                }
++            } else {
++                contentForMode.frame(maxWidth: .infinity, maxHeight: .infinity)
++            }
+         }
+         .rightSidebarButtonBorderShape()
+         .frame(maxWidth: .infinity, maxHeight: .infinity)
+--- a/Sources/RightSidebarTabPreferences.swift
++++ b/Sources/RightSidebarTabPreferences.swift
+@@ -36,7 +36,10 @@
+     }
+ 
+     nonisolated static func hiddenModes(defaults: UserDefaults = .standard) -> Set<RightSidebarMode> {
+-        Set((defaults.stringArray(forKey: hiddenKey) ?? []).compactMap(RightSidebarMode.init(rawValue:)))
++        if let stored = defaults.stringArray(forKey: hiddenKey) {
++            return Set(stored.compactMap(RightSidebarMode.init(rawValue:)))
++        }
++        return DevKitNavigation.isEnabled(defaults: defaults) ? [.find, .feed, .dock, .machines] : []
+     }
+ 
+     nonisolated static func isHidden(_ mode: RightSidebarMode, defaults: UserDefaults = .standard) -> Bool {
+--- a/Sources/FileExplorerState.swift
++++ b/Sources/FileExplorerState.swift
+@@ -73,6 +73,7 @@
+ 
+     init(defaults: UserDefaults = .standard) {
+         self.defaults = defaults
++        DevKitNavigation.migrateSidebarTools(defaults: defaults)
+         self.isVisible = defaults.bool(forKey: "fileExplorer.isVisible")
+         let storedWidth = defaults.double(forKey: "fileExplorer.width")
+         self.width = storedWidth > 0 ? CGFloat(storedWidth) : 220
+--- a/Sources/RightSidebarMode.swift
++++ b/Sources/RightSidebarMode.swift
+@@ -12,7 +12,7 @@
+ 
+     var label: String {
+         switch self {
+-        case .files: return String(localized: "rightSidebar.mode.files", defaultValue: "Files")
++        case .files: return DevKitNavigation.isEnabled(defaults: .standard) ? "File" : String(localized: "rightSidebar.mode.files", defaultValue: "Files")
+         case .find: return String(localized: "rightSidebar.mode.find", defaultValue: "Find")
+         case .sessions: return String(localized: "rightSidebar.mode.sessions", defaultValue: "Vault")
+         case .feed: return String(localized: "rightSidebar.mode.feed", defaultValue: "Feed")
+--- a/Sources/AppDelegate.swift
++++ b/Sources/AppDelegate.swift
+@@ -15831,16 +15831,14 @@
+             let preferredWindow = mainWindowForShortcutEvent(event)
+             if DevKitNavigation.isEnabled(defaults: .standard),
+                let context = preferredRegisteredMainWindowContext(preferredWindow: preferredWindow),
+-               let workspace = context.tabManager.selectedWorkspace,
++               let state = context.fileExplorerState, let workspace = context.tabManager.selectedWorkspace,
+                workspace.remoteConfiguration == nil || workspace.remoteConfiguration?.transport == .ssh {
+-                let defaults = UserDefaults.standard
+-                let visible = defaults.object(forKey: DevKitNavigation.treePreference) as? Bool ?? true
+-                let showing = context.sidebarState.isVisible && context.sidebarSelectionState.selection == .tabs
+-                context.sidebarSelectionState.selection = .tabs
+-                context.sidebarState.setVisible(true)
+-                let fileSelected = defaults.string(forKey: DevKitNavigation.toolPreference) != DevKitSidebarTab.vault.rawValue
+-                defaults.set(DevKitSidebarTab.file.rawValue, forKey: DevKitNavigation.toolPreference)
+-                defaults.set(!showing || !visible || !fileSelected, forKey: DevKitNavigation.treePreference)
++                if state.isVisible && state.mode == .files {
++                    _ = closeRightSidebarInActiveMainWindow(preferredWindow: preferredWindow)
++                } else {
++                    state.mode = .files
++                    state.setVisible(true)
++                }
+                 return true
+             }
+ #if DEBUG

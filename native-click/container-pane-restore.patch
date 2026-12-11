@@ -1,0 +1,47 @@
+--- a/Sources/Workspace.swift
++++ b/Sources/Workspace.swift
+@@ -318,7 +318,10 @@
+             (snapshot.surfaceProjections ?? []).filter { !$0.resource.machine.isLocal }.map(\.panelID)
+         )
+         let cloudProjectionRecordsByPanelID = Dictionary((snapshot.surfaceProjections ?? []).map { ($0.panelID, $0) }, uniquingKeysWith: { first, _ in first })
+-        let panelSnapshotsById = Dictionary(snapshot.panels.map { panel in
++        let panelSnapshotsById = Dictionary(snapshot.panels.compactMap { panel -> (UUID, SessionPanelSnapshot)? in
++            if panel.type == .browser, DevKitGitGraph.isRetiredViewer(title: panel.title, urlString: panel.browser?.urlString) {
++                return nil
++            }
+             var panel = panel
+             if cloudVMBinding != nil || cloudProjectedPanelIDs.contains(panel.id) {
+                 panel.directoryIsTrustedRemoteReport = false
+@@ -9276,6 +9276,15 @@
+             ) ?? false
+             return routed ? .routedToRemote : .failed
+         }
++        if initialCommand == nil, initialInput == nil, tmuxStartCommand == nil, workingDirectory == nil,
++           remotePTYSessionID == nil, startupEnvironment.isEmpty, initialDividerPosition == nil,
++           !suppressWorkspaceRemoteStartupCommand, let pane = paneId(forPanelId: panelId),
++           let target = DevKitContainerGroups.shared.target(self, panelId) {
++            let direction: SurfaceSplitDirection = orientation == .horizontal
++                ? (insertFirst ? .left : .right) : (insertFirst ? .up : .down)
++            return DevKitContainerGroups.shared.openTerminal(target, workspace: self, in: pane,
++                                                             from: panelId, split: direction, focus: focus)
++        }
+         // Cloud ownership precedes option dispatch, including pending panes.
+         // Unsupported launch overrides fail closed instead of spawning a local PTY.
+         if let source = cloudTerminalSourcePlacement(forPanel: panelId) {
+@@ -15215,6 +15224,16 @@
+         let sourceTabId = controller.selectedTab(inPane: originalPane)?.id
+         let sourcePanelId = sourceTabId.flatMap { panelIdFromSurfaceId($0) }
+ 
++        if let sourcePanelId, let target = DevKitContainerGroups.shared.target(self, sourcePanelId) {
++            let outcome = DevKitContainerGroups.shared.openTerminal(target, workspace: self, in: newPane,
++                from: sourcePanelId, seededSplit: orientation == .horizontal ? .right : .down)
++            if !outcome.isAccepted, controller.tabs(inPane: newPane).isEmpty {
++                _ = controller.closePane(newPane)
++            }
++            scheduleTerminalGeometryReconcile()
++            return
++        }
++
+         // Same rule as Cmd+D: a UI split next to a cloud-projected pane continues on that
+         // machine (Workspace+CloudPaneRouting). The new pane already exists and is empty;
+         // the machine's terminal arrives as its first tab when the projection materializes.

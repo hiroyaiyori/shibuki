@@ -1,0 +1,26 @@
+#!/bin/bash
+# Package a signed app and the installer that migrates /Applications/nmux.app.
+set -euo pipefail
+root=$(cd -- "$(dirname -- "$0")/.." && pwd)
+app=${1:?expected signed shibuki.app}
+out=${2:?expected installer directory}
+[[ "$(basename "$app")" == shibuki.app && -x "$app/Contents/Resources/bin/sbk" ]] || exit 1
+/usr/bin/codesign --verify --deep --strict "$app"
+mkdir -p "$out/Contents"
+temp=$(/usr/bin/mktemp -d "$out/Contents/.package.XXXXXXXX")
+trap 'rm -rf "$temp"' EXIT
+/usr/bin/ditto -c -k --norsrc --noextattr --keepParent "$app" "$temp/shibuki-mac-arm64.zip"
+/usr/bin/unzip -tq "$temp/shibuki-mac-arm64.zip" >/dev/null
+/usr/bin/codesign -d --verbose=4 "$app" 2>&1 | /usr/bin/awk -F= '/^CDHash=/{print $2}' > "$temp/app.cdhash"
+[[ "$(cat "$temp/app.cdhash")" =~ ^[0-9a-f]{40}$ ]]
+# Offer the renamed menu helper only to people who already use it.
+"$root/build-macos" "$temp/helper" >/dev/null
+helper="$temp/helper/shibuki DevKit.app"
+/usr/bin/ditto -c -k --norsrc --noextattr --keepParent "$helper" "$temp/shibuki-devkit.zip"
+/usr/bin/codesign -d --verbose=4 "$helper" 2>&1 | /usr/bin/awk -F= '/^CDHash=/{print $2}' > "$temp/helper.cdhash"
+[[ "$(cat "$temp/helper.cdhash")" =~ ^[0-9a-f]{40}$ ]]
+install -m 755 "$root/macos/Installer/install-shibuki.sh" "$out/Contents/install-shibuki.sh"
+install -m 644 "$root/macos/Installer/replace.swift" "$out/Contents/replace.swift"
+install -m 755 "$root/scripts/install-sbk" "$out/Contents/install-sbk"
+mv -f "$temp/shibuki-mac-arm64.zip" "$temp/app.cdhash" "$temp/shibuki-devkit.zip" "$temp/helper.cdhash" "$out/Contents/"
+install -m 755 "$root/macos/Installer/update-mac.command" "$out/update-mac.command"

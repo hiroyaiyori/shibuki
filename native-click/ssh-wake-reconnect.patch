@@ -1,0 +1,74 @@
+diff --git a/Sources/AppDelegate+RemoteSessionPower.swift b/Sources/AppDelegate+RemoteSessionPower.swift
+--- a/Sources/AppDelegate+RemoteSessionPower.swift
++++ b/Sources/AppDelegate+RemoteSessionPower.swift
+@@ -13,6 +13,15 @@
+         // Mac slept must not be pre-empted by the wake re-arm; the enforcement
+         // observer disconnects these workspaces on its next re-evaluation.
+         guard ManagedRemoteConnectionsPolicy.isEnabled else { return }
++        // A pane can move between workspaces. Its provider owns the remote
++        // terminal identity and all open viewers for that SSH machine.
++        let catalog = SurfaceCatalog.shared
++        for machine in catalog.machines.keys where machine.isSSH {
++            guard let provider = catalog.provider(for: machine) as? CmuxTuiSurfaceProvider else { continue }
++            for mirror in provider.manualMirrorSessions.values where mirror.canResumeSSHAttachment {
++                mirror.retryConnection()
++            }
++        }
+         forEachRemoteWorkspace { workspace in
+             workspace.rearmRemoteSessionAfterSystemWake()
+         }
+diff --git a/Sources/Cloud/CloudTuiManualMirrorSession.swift b/Sources/Cloud/CloudTuiManualMirrorSession.swift
+--- a/Sources/Cloud/CloudTuiManualMirrorSession.swift
++++ b/Sources/Cloud/CloudTuiManualMirrorSession.swift
+@@ -109,6 +109,9 @@
+     private var interruption: CloudTerminalAttachmentInterruption?
+     var automaticReconnectSuppressed = false
+     var allowsAutomaticReconnect: Bool { !automaticReconnectSuppressed }
++    var canResumeSSHAttachment: Bool {
++        allowsAutomaticReconnect && phase != .stopped && sharingDetachment == nil && !sharingOwnViewDetached
++    }
+ 
+     /// SSH hosts can continue over the byte-oriented attach protocol when the
+     /// remote cmux-tui predates replay framing. Cloud machines remain strict,
+diff --git a/Sources/Surfaces/CmuxTuiSurfaceProviders.swift b/Sources/Surfaces/CmuxTuiSurfaceProviders.swift
+--- a/Sources/Surfaces/CmuxTuiSurfaceProviders.swift
++++ b/Sources/Surfaces/CmuxTuiSurfaceProviders.swift
+@@ -497,6 +497,7 @@
+                 noteAccessLost(loss)
+                 return false
+             }
++            scheduleSSHTransportRetry(after: error)
+             portDiscovery.linkFailed()
+             let status = await links.status(machineID: machineID)
+             linkState = eventsFeedWarning == nil ? (status?.state ?? .error) : .error
+diff --git a/Sources/Surfaces/CmuxTuiSurfaceProvider+AttachmentRecovery.swift b/Sources/Surfaces/CmuxTuiSurfaceProvider+AttachmentRecovery.swift
+--- a/Sources/Surfaces/CmuxTuiSurfaceProvider+AttachmentRecovery.swift
++++ b/Sources/Surfaces/CmuxTuiSurfaceProvider+AttachmentRecovery.swift
+@@ -83,10 +83,26 @@
+     /// A failed pass never waits for an external edge: the next attempt is
+     /// armed on the bounded backoff and runs through the ordinary refresh,
+     /// which re-reads the graph before resolving again.
+-    func scheduleAttachmentRetry() {
++    func scheduleAttachmentRetry(whileNeeded: @escaping @MainActor () -> Bool = { true }) {
+         let delay = attachmentRetry.scheduleRetry { [weak self] in
++            guard whileNeeded() else { return }
+             self?.scheduleRefresh()
+         }
+         attachmentLog.retry(machineID: machineID, failures: attachmentRetry.failures, delay: delay)
+     }
++
++    private var hasDisconnectedSSHView: Bool {
++        machine.isSSH && ManagedRemoteConnectionsPolicy.isEnabled &&
++            manualMirrorSessions.values.contains { $0.phase == .disconnected && $0.canResumeSSHAttachment }
++    }
++
++    /// A failed SSH graph read happens before attachment reconciliation can
++    /// arm its timer. Share one backoff across this machine's open terminals.
++    func scheduleSSHTransportRetry(after error: Error) {
++        guard hasDisconnectedSSHView, !SSHTuiAttachRetryPolicy.isPermanent(error),
++              !attachmentRetry.isPending else { return }
++        scheduleAttachmentRetry { [weak self] in
++            self?.hasDisconnectedSSHView == true
++        }
++    }
+ }

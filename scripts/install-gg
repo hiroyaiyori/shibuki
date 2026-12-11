@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Install the matching prebuilt Git Graph in the SSH user's home."""
+import argparse
+import base64
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import platform
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+
+def target():
+    arch = {"x86_64": "x64", "amd64": "x64", "aarch64": "aarch64", "arm64": "aarch64"}.get(platform.machine().lower())
+    if sys.platform == "darwin" and arch:
+        return "bun-darwin-" + ("x64-baseline" if arch == "x64" else arch)
+    if sys.platform != "linux" or not arch:
+        raise ValueError("自動配置に対応する SSH ホストは Linux・macOS の x86_64 / arm64 です。")
+    try:
+        glibc = (os.confstr("CS_GNU_LIBC_VERSION") or "").startswith("glibc ")
+    except (OSError, ValueError):
+        glibc = False
+    if not glibc and not any(Path("/lib").glob("ld-musl-*.so.1")):
+        raise ValueError("Linux ホストの libc を判別できません。")
+    return "bun-linux-" + arch + ("" if glibc else "-musl") + ("-baseline" if arch == "x64" else "")
+
+
+def digest(path, algorithm):
+    result = hashlib.new(algorithm)
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            result.update(block)
+    return result
+
+
+def verify_assets(kit, runtime):
+    manifest = json.loads((kit / "release.json").read_text())
+    assets = kit / "gg-dist.tar.gz"
+    engine = kit / (runtime + ".tgz")
+    if digest(assets, "sha256").hexdigest() != manifest["dist_sha256"]:
+        raise ValueError("gg の配布物のチェックサムが一致しません。")
+    integrity = base64.b64encode(digest(engine, "sha512").digest()).decode()
+    if integrity != manifest["runtimes"][runtime]:
+        raise ValueError("Bun のチェックサムが一致しません。")
+    return manifest, integrity
+
+
+def install(kit, runtime):
+    manifest, integrity = verify_assets(kit, runtime)
+    assets = kit / "gg-dist.tar.gz"
+    engine = kit / (runtime + ".tgz")
+    home = Path.home() / ".local/share/cmux-devkit"
+    releases = home / "gg-releases"
+    releases.mkdir(parents=True, exist_ok=True)
+    release_id = hashlib.sha256((manifest["dist_sha256"] + integrity).encode()).hexdigest()
+    release = releases / release_id
+    active = home / "gg"
+    with (home / ".gg-install.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if active.exists() and not active.is_symlink():
+            raise ValueError(f"{active} に既存のディレクトリまたはファイルがあります。")
+        with tempfile.TemporaryDirectory(dir=releases, prefix=".install-") as temp:
+            stage = Path(temp)
+            candidate = stage / "package"
+            if not release.exists():
+                candidate.mkdir()
+                with tarfile.open(assets, "r:gz") as archive:
+                    for member in archive:
+                        name = PurePosixPath(member.name)
+                        if not member.isfile() or name.is_absolute() or ".." in name.parts:
+                            raise ValueError("gg の配布物に無効なファイルがあります。")
+                        output = candidate / name
+                        output.parent.mkdir(parents=True, exist_ok=True)
+                        with output.open("xb") as stream:
+                            shutil.copyfileobj(archive.extractfile(member), stream)
+                with tarfile.open(engine, "r:gz") as archive:
+                    binary = archive.getmember("package/bin/bun")
+                    if not binary.isfile():
+                        raise ValueError("Bun の実行ファイルが見つかりません。")
+                    with (candidate / "bin/bun").open("xb") as stream:
+                        shutil.copyfileobj(archive.extractfile(binary), stream)
+                for name in ("gg", "bun"):
+                    (candidate / "bin" / name).chmod(0o755)
+            checked = release if release.exists() else candidate
+            if subprocess.check_output([str(checked / "bin/bun"), "--version"], text=True).strip() != manifest["bun"]:
+                raise ValueError("Bun のバージョンが一致しません。")
+            subprocess.run([sys.executable, str(kit / "scripts/check-gg"), str(checked / "bin/gg")], check=True)
+            (checked / ".container-repository-history-v1").touch()
+            if checked == candidate:
+                (candidate / ".container-build").write_text(str(release.resolve() / "bin/gg") + "\n")
+                candidate.rename(release)
+            for name in ("gg-live-history", "gg-fetch-on-reload"):
+                (home / name).touch()
+            # Future updates switch the verified marker and the executable with one rename.
+            (stage / "marker").symlink_to("gg/.container-build")
+            (stage / "link").symlink_to(release)
+            os.replace(stage / "link", active)
+            os.replace(stage / "marker", home / "gg-container-build")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--target", action="store_true")
+    parser.add_argument("--verify-assets", metavar="RUNTIME")
+    args = parser.parse_args()
+    try:
+        if args.verify_assets:
+            verify_assets(Path(__file__).resolve().parents[1], args.verify_assets)
+            sys.exit(0)
+        runtime = target()
+        if args.target:
+            print(runtime)
+        else:
+            install(Path(__file__).resolve().parents[1], runtime)
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError, tarfile.TarError) as error:
+        sys.exit(str(error))

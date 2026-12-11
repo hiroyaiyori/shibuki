@@ -1,0 +1,24 @@
+#!/bin/sh
+set -eu
+case $(uname -m) in
+  x86_64|amd64) arch=x64 ;;
+  aarch64|arm64) arch=aarch64 ;;
+  *) echo 'Unsupported SSH host architecture' >&2; exit 1 ;;
+esac
+variant=
+case $(uname -s) in
+  Darwin) os=darwin ;;
+  Linux)
+    os=linux
+    case $(getconf GNU_LIBC_VERSION 2>/dev/null || :) in
+      'glibc '*) ;;
+      *) if [ "$arch" = x64 ]; then loader=x86_64; else loader=aarch64; fi
+         if [ -e "/lib/ld-musl-$loader.so.1" ]; then variant=-musl
+         elif [ ! -e "/lib/ld-linux-aarch64.so.1" ] && [ ! -e "/lib64/ld-linux-x86-64.so.2" ]; then
+           echo 'Cannot identify the SSH host libc' >&2; exit 1
+         fi ;;
+    esac ;;
+  *) echo 'Unsupported SSH host OS' >&2; exit 1 ;;
+esac
+if [ "$arch" = x64 ]; then variant="$variant-baseline"; fi
+printf 'bun-%s-%s%s\n' "$os" "$arch" "$variant"

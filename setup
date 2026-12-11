@@ -1,0 +1,48 @@
+#!/bin/bash
+set -euo pipefail
+usage() { echo "Usage: ./setup [SSH_HOST]"; }
+if [[ ${1:-} == --help || ${1:-} == -h ]]; then usage; exit 0; fi
+if [[ $# -gt 1 || ( $# == 1 && ( -z $1 || $1 == -* ) ) ]]; then usage >&2; exit 2; fi
+[[ $(uname -s) == Darwin ]] || { echo 'Run setup on your Mac' >&2; exit 1; }
+src=$(cd "$(dirname "$0")" && pwd)
+"$src/scripts/install-sbk" "$src/bin/sbk"
+if ! xcrun --find swiftc >/dev/null 2>&1; then echo 'Run xcode-select --install, then rerun setup.' >&2; exit 1; fi
+if [[ -z ${CMUX_BUNDLED_CLI_PATH:-} ]]; then
+    for bundle in /Applications/shibuki.app "$HOME/Applications/shibuki.app"; do
+        if [[ -x "$bundle/Contents/Resources/bin/sbk" ]]; then
+            export CMUX_BUNDLED_CLI_PATH="$bundle/Contents/Resources/bin/sbk"
+            break
+        fi
+    done
+fi
+if [[ -z ${CMUX_BUNDLED_CLI_PATH:-} ]] && ! command -v cmux >/dev/null && [[ ! -d /Applications/cmux.app ]]; then
+    echo '先に shibuki.app をインストールしてください。' >&2; exit 1
+fi
+"$src/build-macos"
+app="$HOME/Applications/shibuki DevKit.app"
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$app"
+cli="$app/Contents/Resources/devkit/cli.py"
+if [[ $# == 1 ]]; then
+    /usr/bin/python3 "$cli" allow "$1"
+    kit=${NMUX_GG_KIT:-"$src/.build/gg-ssh-update"}
+    if [[ -z ${NMUX_GG_KIT:-} ]]; then
+        inputs=$(cd "$src" && shasum -a 256 scripts/{build-gg-macos,build-gg-ssh,check-gg,install-gg,gg-host.mjs,gg-runtime-target,update-gg-ssh,Bun-LICENSE.md} patches/gg-live-history.patch)
+        if [[ ! -x "$kit/update-gg.command" || $(cat "$kit/.build-inputs" 2>/dev/null || true) != "$inputs" ]]; then
+            package="$src/.build/gg-macos"
+            "$src/scripts/build-gg-macos" "$package"
+            python3 "$src/scripts/build-gg-ssh" "$package" "$kit"
+            printf '%s\n' "$inputs" > "$kit/.build-inputs"
+        fi
+    fi
+    "$kit/update-gg.command" "$1"
+    ssh -T -o ClearAllForwardings=yes -- "$1" 'set -eu; d="$HOME/.local/share/cmux-devkit"; t=$(mktemp "$d/action.XXXXXXXX"); if cat > "$t" && chmod 700 "$t" && mv -f "$t" "$d/action"; then mkdir -p "$HOME/.local/bin"; link="$HOME/.local/bin/shibuki-action"; if [ ! -e "$link" ] && [ ! -L "$link" ]; then ln -s "$d/action" "$link"; elif [ "$(readlink "$link")" != "$d/action" ]; then echo "shibuki-action already exists" >&2; exit 1; fi; exit 0; else rm -f "$t"; exit 1; fi' < "$src/scripts/action"
+fi
+client=$(/usr/bin/python3 "$cli" client)
+/usr/bin/python3 "$src/scripts/configure-actions.py" "$HOME/.config/cmux/cmux.json" "$client"
+if [[ -z ${CMUX_WORKSPACE_ID:-} ]]; then if [[ -d /Applications/shibuki.app ]]; then open -g /Applications/shibuki.app; elif [[ -d "$HOME/Applications/shibuki.app" ]]; then open -g "$HOME/Applications/shibuki.app"; else open -g -b com.cmuxterm.app; fi; fi
+"$src/scripts/start-helper"
+cmux_cli=${CMUX_BUNDLED_CLI_PATH:-$(command -v cmux || true)}
+if [[ -z "$cmux_cli" ]]; then cmux_cli=/Applications/cmux.app/Contents/Resources/bin/cmux; fi
+"$cmux_cli" reload-config >/dev/null 2>&1 || true
+echo 'shibuki DevKit installed. Reload shibuki settings (Cmd+Shift+,).'
+if [[ $# == 1 ]]; then printf 'In shibuki, run: sbk ssh %q\n' "$1"; fi

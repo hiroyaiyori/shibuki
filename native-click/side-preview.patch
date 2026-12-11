@@ -1,0 +1,129 @@
+--- a/Sources/CommandClickFileOpenRouter.swift
++++ b/Sources/CommandClickFileOpenRouter.swift
+@@ -27,7 +27,7 @@
+             if TerminalHTMLFileBrowserAction(defaults: defaults).open(
+                 fileURL: URL(fileURLWithPath: filePath), sourcePanelId: sourcePanelId, container: workspace
+             ) { return true }
+-            if let panel = workspace.openFileSurfaces(inPane: pane, filePaths: [filePath], focus: true).first {
++            if let panel = DevKitPreviewPlacement(workspace, from: pane).document(filePath) {
+                 previews.opened(panel.id, in: workspace, origin: "local", path: filePath)
+                 return true
+             }
+--- a/Sources/RemoteTerminalFilePreviewCoordinator.swift
++++ b/Sources/RemoteTerminalFilePreviewCoordinator.swift
+@@ -152,9 +152,7 @@
+                 guard let self, let workspace, isCurrent() else { return }
+                 if previewURL != nil {
+                     guard let pane = workspace.paneId(forPanelId: sourcePanelID),
+-                          let preview = workspace.newBrowserSurface(inPane: pane, url: targetURL, focus: true,
+-                                                      bypassInsecureHTTPHostOnce: "localhost",
+-                                                      allowsExternalBrowserFallback: false) else {
++                          let preview = DevKitPreviewPlacement(workspace, from: pane).browser(targetURL) else {
+                         NSSound.beep()
+                         return
+                     }
+@@ -169,7 +167,7 @@
+                 if DevKitNavigation.isEnabled(defaults: self.defaults),
+                    CommandClickFileOpenRouter.shouldRouteInCmux(path: targetURL.path, defaults: self.defaults),
+                    let pane = workspace.paneId(forPanelId: sourcePanelID),
+-                   let preview = workspace.openFilePreviewSurfaces(inPane: pane, filePaths: [targetURL.path], focus: true).first {
++                   let preview = DevKitPreviewPlacement(workspace, from: pane).file(targetURL.path) {
+                     DevKitPreviews.shared.opened(preview.id, in: workspace, origin: configuration.displayTarget, path: targetURL.path)
+                     return
+                 }
+--- a/Sources/FileExplorerPreviewCoordinator.swift
++++ b/Sources/FileExplorerPreviewCoordinator.swift
+@@ -15,7 +15,7 @@
+             if DevKitNavigation.isEnabled(defaults: .standard) {
+                 let previews = DevKitPreviews.shared
+                 if previews.focusExisting(workspace, pane: pane, origin: "local", path: path) { return }
+-                if let panel = workspace.openFileSurfaces(inPane: pane, filePaths: [path], focus: true).first {
++                if let panel = DevKitPreviewPlacement(workspace, from: pane).document(path) {
+                     previews.opened(panel.id, in: workspace, origin: "local", path: path)
+                 }
+                 return
+@@ -26,6 +26,12 @@
+         }
+         guard let remoteProvider = provider as? any RemoteFileExplorerProvider else { return }
+         let providerIdentity = remoteProvider.remoteIdentity
++        func openDownloadedFile(_ path: String, in workspace: Workspace) -> FilePreviewPanel? {
++            if DevKitNavigation.isEnabled(defaults: .standard) {
++                return DevKitPreviewPlacement(workspace, from: pane).file(path)
++            }
++            return workspace.newFilePreviewSurface(inPane: pane, filePath: path, focus: true)
++        }
+         Task { [weak workspace, store] in
+             guard let workspace else { return }
+             do {
+@@ -43,8 +49,7 @@
+                     try target.validate(vmID: cloud.vmID)
+                     // Markdown also uses the read-only file preview: its links must
+                     // never resolve relative remote paths through the Mac browser.
+-                    if let panel = workspace.openFilePreviewSurfaces(inPane: pane, filePaths: [lease.url.path],
+-                        focus: true, reuseExisting: false).first {
++                    if let panel = openDownloadedFile(lease.url.path, in: workspace) {
+                         panel.cloudPreviewLease = lease
+                         if DevKitNavigation.isEnabled(defaults: .standard) {
+                             DevKitPreviews.shared.opened(panel.id, in: workspace, origin: providerIdentity, path: path)
+@@ -63,8 +68,7 @@
+                     ) { return }
+                     let lease = try await store.cloudPreviewCache.materialize(path: path, provider: remote)
+                     guard isCurrent(), store.resourceContextID == context else { return }
+-                    if let panel = workspace.openFilePreviewSurfaces(inPane: pane, filePaths: [lease.url.path],
+-                        focus: true, reuseExisting: false).first {
++                    if let panel = openDownloadedFile(lease.url.path, in: workspace) {
+                         panel.cloudPreviewLease = lease
+                         if DevKitNavigation.isEnabled(defaults: .standard) {
+                             DevKitPreviews.shared.opened(panel.id, in: workspace, origin: providerIdentity, path: path)
+@@ -99,6 +103,7 @@
+         validate: @escaping @MainActor () throws -> Void,
+         provider: any RemoteFileExplorerProvider
+     ) async throws -> Bool {
++        let placement = DevKitNavigation.isEnabled(defaults: .standard) ? DevKitPreviewPlacement(workspace, from: pane) : nil
+         guard let existing = workspace.panels.values
+             .compactMap({ $0 as? FilePreviewPanel })
+             .first(where: {
+@@ -115,7 +120,8 @@
+               workspace.panels[existing.id] != nil else { return true }
+         try validate()
+         _ = existing.reloadFromDisk()
+-        _ = workspace.openOrFocusFilePreviewSurface(inPane: pane, filePath: existing.filePath, focus: true)
++        if let placement { placement.reveal(existing) }
++        else { _ = workspace.openOrFocusFilePreviewSurface(inPane: pane, filePath: existing.filePath, focus: true) }
+         workspace.handKeyboardFocusFromRightSidebarAfterFileOpen(to: existing)
+         return true
+     }
+--- a/cmuxTests/TabManagerUnitTests.swift
++++ b/cmuxTests/TabManagerUnitTests.swift
+@@ -2252,6 +2252,31 @@
+             XCTAssertEqual(promptCount, 2)
+             XCTAssertNotNil(workspace.panels[initialPanelId])
+         }
++    }
++
++    func testTemporaryFileStaysSelectedAcrossPanesUntilItsOwnPaneSelectsAnotherTab() throws {
++        let manager = TabManager()
++        let workspace = try XCTUnwrap(manager.selectedWorkspace)
++        let leftTerminal = try XCTUnwrap(workspace.focusedPanelId)
++        let rightTerminal = try XCTUnwrap(workspace.newTerminalSplit(from: leftTerminal, orientation: .horizontal))
++        let rightPane = try XCTUnwrap(workspace.paneId(forPanelId: rightTerminal.id))
++        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".txt")
++        try Data("preview".utf8).write(to: file)
++        defer { try? FileManager.default.removeItem(at: file) }
++
++        let preview = try XCTUnwrap(workspace.newFilePreviewSurface(inPane: rightPane, filePath: file.path, focus: true))
++        DevKitPreviews.shared.opened(preview.id, in: workspace, origin: "local", path: file.path)
++        workspace.focusPanel(leftTerminal)
++        drainMainQueue()
++        XCTAssertEqual(workspace.effectiveSelectedPanelId(inPane: rightPane), preview.id)
++        XCTAssertTrue(DevKitPreviews.shared.temporary.contains(preview.id))
++        XCTAssertFalse(workspace.isPanelPinned(preview.id))
++
++        workspace.focusPanel(rightTerminal.id)
++        drainMainQueue()
++        XCTAssertNil(workspace.panels[preview.id])
++        XCTAssertFalse(DevKitPreviews.shared.temporary.contains(preview.id))
++        XCTAssertNotNil(workspace.panels[leftTerminal])
+     }
+ 
+     func testExplicitCloseOfPinnedFilePreservesPinOnCancelAndClosesOnConfirmation() throws {

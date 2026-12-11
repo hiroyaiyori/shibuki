@@ -1,0 +1,358 @@
+--- a/Sources/AppDelegate.swift
++++ b/Sources/AppDelegate.swift
+@@ -15829,6 +15829,18 @@
+ 
+         if matchConfiguredShortcut(event: event, action: .focusRightSidebar) {
+             let preferredWindow = mainWindowForShortcutEvent(event)
++            if DevKitNavigation.isEnabled(defaults: .standard),
++               let context = preferredRegisteredMainWindowContext(preferredWindow: preferredWindow),
++               let workspace = context.tabManager.selectedWorkspace,
++               workspace.remoteConfiguration == nil || workspace.remoteConfiguration?.transport == .ssh {
++                let defaults = UserDefaults.standard
++                let visible = defaults.object(forKey: DevKitNavigation.treePreference) as? Bool ?? true
++                let showing = context.sidebarState.isVisible && context.sidebarSelectionState.selection == .tabs
++                context.sidebarSelectionState.selection = .tabs
++                context.sidebarState.setVisible(true)
++                defaults.set(!showing || !visible, forKey: DevKitNavigation.treePreference)
++                return true
++            }
+ #if DEBUG
+             let beforeResponder = shortcutRoutingFirstResponder(preferredWindow: preferredWindow)
+             dlog(
+--- a/Sources/KeyboardShortcutSettings.swift
++++ b/Sources/KeyboardShortcutSettings.swift
+@@ -650,7 +650,7 @@
+             case .moveSurfaceToPaneDown:
+                 return StoredShortcut(key: "↓", command: true, shift: true, option: true, control: false)
+             case .selectSurfaceByNumber:
+-                return StoredShortcut(key: "1", command: false, shift: false, option: false, control: true)
++                return StoredShortcut(key: "1", command: true, shift: false, option: false, control: false)
+             case .newSurface:
+                 return StoredShortcut(key: "t", command: true, shift: false, option: false, control: false)
+             case .toggleTerminalCopyMode:
+@@ -677,7 +677,7 @@
+                 // cmux, and sits next to the full-clear chord. Rebindable in Settings → Keyboard Shortcuts.
+                 return StoredShortcut(key: "k", command: true, shift: true, option: false, control: false)
+             case .selectWorkspaceByNumber:
+-                return StoredShortcut(key: "1", command: true, shift: false, option: false, control: false)
++                return StoredShortcut(key: "1", command: true, shift: false, option: true, control: false)
+             case .moveWorkspaceUp: return StoredShortcut(key: "[", command: true, shift: false, option: true, control: true)
+             case .moveWorkspaceDown: return StoredShortcut(key: "]", command: true, shift: false, option: true, control: true)
+             case .toggleRightSidebar:
+--- a/Sources/Workspace.swift
++++ b/Sources/Workspace.swift
+@@ -471,6 +471,7 @@
+             return PIDPresence.current(pid: pid_t($0))
+         }
+     ) -> SessionPanelSnapshot? {
++        guard !DevKitPreviews.shared.isDisposable(panelId, in: self) else { return nil }
+         guard let panel = panels[panelId] else { return nil }
+ 
+         let localTmuxStartCommand = (panel as? TerminalPanel).flatMap {
+--- a/Sources/RemoteTerminalFilePreviewCoordinator.swift
++++ b/Sources/RemoteTerminalFilePreviewCoordinator.swift
+@@ -130,6 +130,17 @@
+                         return
+                     }
+                     if let group { groups.assign(group, workspace: workspace, panel: preview.id) }
++                    if DevKitNavigation.isEnabled(defaults: self.defaults) {
++                        DevKitPreviews.shared.opened(preview.id, in: workspace,
++                            origin: group?.container ?? configuration.displayTarget, path: targetURL.absoluteString)
++                    }
++                    return
++                }
++                if DevKitNavigation.isEnabled(defaults: self.defaults),
++                   CommandClickFileOpenRouter.shouldRouteInCmux(path: targetURL.path, defaults: self.defaults),
++                   let pane = workspace.paneId(forPanelId: sourcePanelID),
++                   let preview = workspace.openFilePreviewSurfaces(inPane: pane, filePaths: [targetURL.path], focus: true).first {
++                    DevKitPreviews.shared.opened(preview.id, in: workspace, origin: configuration.displayTarget, path: targetURL.path)
+                     return
+                 }
+                 let opened = CommandClickFileOpenRouter.openInCmux(
+--- a/Sources/CommandClickFileOpenRouter.swift
++++ b/Sources/CommandClickFileOpenRouter.swift
+@@ -19,6 +19,19 @@
+         filePath: String,
+         defaults: UserDefaults = .standard
+     ) -> Bool {
++        if DevKitNavigation.isEnabled(defaults: defaults), !workspace.usesRemoteDirectoryProvenance,
++           shouldRouteInCmux(path: filePath, defaults: defaults),
++           let pane = workspace.paneId(forPanelId: sourcePanelId) {
++            let previews = DevKitPreviews.shared
++            if previews.focusExisting(workspace, pane: pane, origin: "local", path: filePath) { return true }
++            if TerminalHTMLFileBrowserAction(defaults: defaults).open(
++                fileURL: URL(fileURLWithPath: filePath), sourcePanelId: sourcePanelId, container: workspace
++            ) { return true }
++            if let panel = workspace.openFileSurfaces(inPane: pane, filePaths: [filePath], focus: true).first {
++                previews.opened(panel.id, in: workspace, origin: "local", path: filePath)
++                return true
++            }
++        }
+         let store = FileRouteSettingsStore(defaults: defaults)
+         if store.shouldRouteMarkdown(path: filePath),
+            workspace.openOrFocusMarkdownSplit(from: sourcePanelId, filePath: filePath) != nil {
+--- a/Sources/FileExplorerPreviewCoordinator.swift
++++ b/Sources/FileExplorerPreviewCoordinator.swift
+@@ -12,6 +12,14 @@
+         let context = store.resourceContextID
+         if provider is LocalFileExplorerProvider {
+             guard !workspace.usesRemoteDirectoryProvenance else { return }
++            if DevKitNavigation.isEnabled(defaults: .standard) {
++                let previews = DevKitPreviews.shared
++                if previews.focusExisting(workspace, pane: pane, origin: "local", path: path) { return }
++                if let panel = workspace.openFileSurfaces(inPane: pane, filePaths: [path], focus: true).first {
++                    previews.opened(panel.id, in: workspace, origin: "local", path: path)
++                }
++                return
++            }
+             _ = workspace.openFileSurfaces(inPane: pane, filePaths: [path], focus: true,
+                                           reuseExisting: true, duplicateWhenFocused: true)
+             return
+@@ -38,6 +46,9 @@
+                     if let panel = workspace.openFilePreviewSurfaces(inPane: pane, filePaths: [lease.url.path],
+                         focus: true, reuseExisting: false).first {
+                         panel.cloudPreviewLease = lease
++                        if DevKitNavigation.isEnabled(defaults: .standard) {
++                            DevKitPreviews.shared.opened(panel.id, in: workspace, origin: providerIdentity, path: path)
++                        }
+                         Self.installRemotePreviewRefresh(
+                             on: panel, workspace: workspace,
+                             isCurrent: isCurrent, provider: cloud, vmID: cloud.vmID, target: target
+@@ -55,6 +66,9 @@
+                     if let panel = workspace.openFilePreviewSurfaces(inPane: pane, filePaths: [lease.url.path],
+                         focus: true, reuseExisting: false).first {
+                         panel.cloudPreviewLease = lease
++                        if DevKitNavigation.isEnabled(defaults: .standard) {
++                            DevKitPreviews.shared.opened(panel.id, in: workspace, origin: providerIdentity, path: path)
++                        }
+                         Self.installRemotePreviewRefresh(
+                             on: panel, workspace: workspace,
+                             isCurrent: isCurrent, provider: remote, vmID: nil, target: nil
+--- a/Sources/FileExplorerView.swift
++++ b/Sources/FileExplorerView.swift
+@@ -1279,6 +1279,16 @@
+         outlineView.dataSource = coordinator
+         outlineView.delegate = coordinator
+         outlineView.target = coordinator
++        FileExplorerCommandClick.install(on: outlineView) { [weak outlineView, weak coordinator] row in
++            guard let view = outlineView, let coordinator,
++                  let node = view.item(atRow: row) as? FileExplorerNode,
++                  node.resourceContextID == nil || node.resourceContextID == coordinator.store.resourceContextID else { return }
++            if node.isDirectory {
++                coordinator.openNode(in: view, at: row)
++            } else {
++                coordinator.onOpenFilePreview(node.path)
++            }
++        }
+         outlineView.onNativeDragPointerBoundary = { [weak coordinator, weak outlineView] in
+             guard let outlineView else { return }
+             coordinator?.prepareForNativeDragBoundary(on: outlineView)
+@@ -1341,6 +1351,11 @@
+         searchResultsView.dataSource = self
+         searchResultsView.delegate = self
+         searchResultsView.target = self
++        FileExplorerCommandClick.install(on: searchResultsView) { [weak self] row in
++            guard let self, currentResourceContextID == coordinator.store.resourceContextID,
++                  searchSnapshot.results.indices.contains(row) else { return }
++            coordinator.onOpenFilePreview(searchSnapshot.results[row].path)
++        }
+         searchResultsView.doubleAction = #selector(openSelectedSearchResultFromTable(_:))
+         searchResultsView.setDraggingSourceOperationMask(.move, forLocal: true)
+         let searchMenu = NSMenu()
+@@ -2301,3 +2316,30 @@
+         outlineView.activeNativeDragOwnership = nil
+     }
+ }
++
++/// Handle a completed Command-click on the pointed row. AppKit keeps tracking drags normally.
++@MainActor
++private final class FileExplorerCommandClick: NSClickGestureRecognizer, NSGestureRecognizerDelegate {
++    private var openRow: ((Int) -> Void)?
++
++    static func install(on table: NSTableView, open: @escaping (Int) -> Void) {
++        let click = FileExplorerCommandClick(target: nil, action: nil)
++        click.openRow = open
++        click.target = click
++        click.action = #selector(click.openAtPointer)
++        click.delegate = click
++        table.addGestureRecognizer(click)
++    }
++
++    func gestureRecognizer(_ gestureRecognizer: NSGestureRecognizer, shouldAttemptToRecognizeWith event: NSEvent) -> Bool {
++        DevKitNavigation.isEnabled(defaults: .standard) &&
++            event.modifierFlags.intersection([.command, .shift, .control, .option]) == .command
++    }
++
++    @objc private func openAtPointer() {
++        guard state == .ended, let table = view as? NSTableView else { return }
++        let row = table.row(at: location(in: table))
++        guard row >= 0 else { return }
++        openRow?(row)
++    }
++}
+--- a/Sources/GhosttyTerminalView.swift
++++ b/Sources/GhosttyTerminalView.swift
+@@ -8685,7 +8685,36 @@
+             linkActivationAuthorized: linkActivationAuthorized
+         )
+         _ = finishGhosttyMouseSession(pendingSession)
++        let editingModifiers: NSEvent.ModifierFlags = [.command, .option, .control, .shift]
++        if event.clickCount == 2, completion?.isDrag == false, bounds.contains(point), desiredFocus,
++           releaseFlags.intersection(editingModifiers).isEmpty,
++           event.modifierFlags.intersection(editingModifiers).isEmpty {
++            openDoubleClickedFile(at: point, surface: surface)
++        }
+         return true
++    }
++
++    private func openDoubleClickedFile(at point: NSPoint, surface: ghostty_surface_t) {
++        guard let terminalSurface, let workspace = terminalSurface.owningWorkspace(),
++              let panel = workspace.terminalPanel(for: terminalSurface.id),
++              let hit = TerminalGridPath.snapshot(surface: surface, x: point.x, y: bounds.height - point.y)
++                ?? visibleWordPathSnapshot(at: point, panel: panel) else { return }
++        let tokens = TerminalGridPath.tokens(in: hit.line, column: hit.column)
++        if workspace.terminalLinkIsRemoteTerminal(terminalSurface.id) {
++            _ = remoteFilePreviewCoordinator.open(workspace: workspace, sourcePanelID: terminalSurface.id,
++                tokens: tokens, confirmedFileOnly: true)
++            return
++        }
++        guard workspace.canResolveTerminalPathsAgainstLocalFilesystem(surfaceID: terminalSurface.id),
++              let cwd = resolvedWordPathWorkingDirectory(workspace: workspace, terminalSurface: terminalSurface) else { return }
++        let resolver = TerminalPathResolver()
++        for token in tokens {
++            if let path = resolver.resolveOpenURLFileReference(token, cwd: cwd)?.path,
++               CommandClickFileOpenRouter.shouldRouteInCmux(path: path) {
++                _ = CommandClickFileOpenRouter.openInCmux(workspace: workspace, sourcePanelId: terminalSurface.id, filePath: path)
++                return
++            }
++        }
+     }
+ 
+     private func beginCommandClickReleaseRouting(linkActivationAuthorized: Bool) {
+--- a/Sources/RemoteTerminalFilePreviewCoordinator.swift
++++ b/Sources/RemoteTerminalFilePreviewCoordinator.swift
+@@ -30,6 +30,11 @@
+ 
+     @discardableResult
+     func open(workspace: Workspace, sourcePanelID: UUID, tokens: [String]) -> Bool {
++        open(workspace: workspace, sourcePanelID: sourcePanelID, tokens: tokens, confirmedFileOnly: false)
++    }
++
++    @discardableResult
++    func open(workspace: Workspace, sourcePanelID: UUID, tokens: [String], confirmedFileOnly: Bool) -> Bool {
+         let tokens = tokens.filter { RemoteTerminalPathResolver().isFileReference($0) }
+         guard !tokens.isEmpty,
+               let configuration = workspace.remoteTerminalFilePreviewConfiguration(for: sourcePanelID),
+@@ -82,7 +87,10 @@
+             ).map { $0.hasPrefix(prefix) ? "./" + String($0.dropFirst(prefix.count)) : $0 }
+             return binding.url(workspace: workspace.id, paths: paths, session: group?.session)
+         }
+-        if group != nil && previewURL == nil { NSSound.beep(); return true }
++        if binding != nil && previewURL == nil {
++            if !confirmedFileOnly { NSSound.beep() }
++            return true
++        }
+         let task = Task { [weak self, weak workspace, weak panel, weak sourceSurface] in
+             defer {
+                 if self?.tasks[sourcePanelID]?.id == requestID {
+@@ -91,7 +99,12 @@
+             }
+             do {
+                 let targetURL: URL = try await withThrowingTaskGroup(of: URL.self) { group in
+-                    if let previewURL { return previewURL }
++                    if let previewURL {
++                        if confirmedFileOnly {
++                            return try await DevKitGuestFiles.resolveFile(previewURL, remote: configuration)
++                        }
++                        return previewURL
++                    }
+                     group.addTask { try await loader.load(tokens: tokens, workingDirectory: directory) }
+                     group.addTask {
+                         // A genuine transfer deadline, not a delay used to synchronize UI state.
+@@ -153,7 +166,7 @@
+                 cmuxDebugLog("remotePreview.complete request=\(requestID.uuidString) opened=\(opened)")
+                 #endif
+             } catch {
+-                guard !Task.isCancelled else { return }
++                guard !Task.isCancelled, !confirmedFileOnly else { return }
+                 #if DEBUG
+                 cmuxDebugLog("remotePreview.failed request=\(requestID.uuidString)")
+                 #endif
+--- a/Sources/RemoteTerminalFilePreviewCoordinator.swift
++++ b/Sources/RemoteTerminalFilePreviewCoordinator.swift
+@@ -143,6 +143,10 @@
+                         return
+                     }
+                     if let group { groups.assign(group, workspace: workspace, panel: preview.id) }
++                    if confirmedFileOnly {
++                        workspace.setPanelCustomTitle(panelId: preview.id, title: targetURL.lastPathComponent,
++                            propagateToRemoteTmux: false, propagateToCloud: false)
++                    }
+                     if DevKitNavigation.isEnabled(defaults: self.defaults) {
+                         DevKitPreviews.shared.opened(preview.id, in: workspace,
+                             origin: group?.container ?? configuration.displayTarget, path: targetURL.absoluteString)
+--- a/Sources/TabManager.swift
++++ b/Sources/TabManager.swift
+@@ -3491,7 +3491,7 @@
+             tab.markExplicitClose(surfaceId: surfaceId)
+         }
+         tab.markCloseHistoryEligible(panelId: panelId)
+-        let closed = tab.closePanel(panelId)
++        let closed = DevKitPreviews.shared.closeFromTabCommand(panelId, in: tab)
+ #if DEBUG
+         cmuxDebugLog(
+             "surface.close.shortcut tab=\(tab.id.uuidString.prefix(5)) " +
+--- a/Sources/Workspace.swift
++++ b/Sources/Workspace.swift
+@@ -14629,7 +14629,7 @@
+         }
+ 
+         if let panelId = panelIdFromSurfaceId(tab.id),
+-           pinnedPanelIds.contains(panelId) {
++           pinnedPanelIds.contains(panelId), DevKitPreviews.shared.fileBeingClosedByUser != panelId {
+             clearStagedClosedBrowserRestoreSnapshot(for: tab.id)
+             clearCloseHistoryEligibility(tabId: tab.id, panelId: panelId)
+             NSSound.beep()
+--- a/cmuxTests/TabManagerUnitTests.swift
++++ b/cmuxTests/TabManagerUnitTests.swift
+@@ -2252,6 +2252,40 @@
+             XCTAssertEqual(promptCount, 2)
+             XCTAssertNotNil(workspace.panels[initialPanelId])
+         }
++    }
++
++    func testExplicitCloseOfPinnedFilePreservesPinOnCancelAndClosesOnConfirmation() throws {
++        let manager = TabManager()
++        let workspace = try XCTUnwrap(manager.selectedWorkspace)
++        let pane = try XCTUnwrap(workspace.bonsplitController.focusedPaneId)
++        let terminal = try XCTUnwrap(workspace.focusedPanelId)
++        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
++        defer { try? FileManager.default.removeItem(at: directory) }
++        let url = directory.appendingPathComponent("note.txt")
++        try Data("original".utf8).write(to: url)
++        let file = try XCTUnwrap(workspace.newFilePreviewSurface(inPane: pane, filePath: url.path, focus: true))
++        workspace.setPanelPinned(panelId: file.id, pinned: true)
++        XCTAssertFalse(workspace.closePanel(file.id))
++        file.updateTextContent("draft")
++        XCTAssertTrue(file.isDirty)
++        var prompts = 0
++        var discard = false
++        manager.confirmCloseHandler = { _, _, _ in prompts += 1; return discard }
++        manager.closeCurrentPanelWithConfirmation()
++        drainMainQueue()
++        drainMainQueue()
++        XCTAssertEqual(prompts, 1)
++        XCTAssertTrue(workspace.isPanelPinned(file.id))
++        XCTAssertEqual(file.textContent, "draft")
++        discard = true
++        manager.closeCurrentPanelWithConfirmation()
++        drainMainQueue()
++        drainMainQueue()
++        XCTAssertEqual(prompts, 2)
++        XCTAssertNil(workspace.panels[file.id])
++        XCTAssertNotNil(workspace.panels[terminal])
++        XCTAssertEqual(try Data(contentsOf: url), Data("original".utf8))
+     }
+ 
+     func testMiddleClickCloseDoesNotUseXButtonWarning() throws {

@@ -1,0 +1,156 @@
+--- a/Sources/Panels/FilePreviewPanel.swift
++++ b/Sources/Panels/FilePreviewPanel.swift
+@@ -1304,7 +1304,10 @@
+     private var remoteWriter: RemoteTextWriter?
+     private var textIsLoaded = false
+ 
+-    private var canEditText: Bool { cloudPreviewLease == nil || (remoteWriter != nil && textIsLoaded && !isFileUnavailable) }
++    var supportsDocumentEditing: Bool { cloudPreviewLease == nil || remoteWriter != nil }
++    private var canEditText: Bool { supportsDocumentEditing && (cloudPreviewLease == nil || (textIsLoaded && !isFileUnavailable)) }
++
++    private var localDocumentURL: URL? { cloudPreviewRemotePath == nil ? fileURL : nil }
+ 
+     func enableRemoteEditing(connection: SSHFileExplorerConnection, container: String?, provider: any RemoteFileExplorerProvider) {
+         guard let lease = cloudPreviewLease, lease.remoteIdentity == provider.remoteIdentity else { return }
+@@ -1345,12 +1348,15 @@
+             focus()
+             return
+         }
+-        switch documentFormat {
++        showDocumentPreview(documentFormat)
++    }
++
++    private func showDocumentPreview(_ format: FileDocumentFormat) {
++        switch format {
+         case .markdown:
+             documentPreview = .markdown(MarkdownRendererSession())
+         case .html:
+-            let localDocument = cloudPreviewRemotePath == nil ? fileURL : nil
+-            documentPreview = .html(HTMLFilePreviewSession(localDocument: localDocument))
++            documentPreview = .html(HTMLFilePreviewSession { [weak self] in self?.localDocumentURL })
+         }
+     }
+ 
+@@ -1483,7 +1489,7 @@
+     }
+ 
+     func handleDroppedFileURLsAsText(_ urls: [URL]) -> Bool {
+-        guard canEditText, previewMode == .text, let textView else { return false }
++        guard canEditText, previewMode == .text, documentPreview == nil, let textView else { return false }
+         let text = TerminalImageTransferPlanner.insertedText(forFileURLs: urls)
+         guard !text.isEmpty else { return false }
+         textView.window?.makeFirstResponder(textView)
+@@ -1630,6 +1636,9 @@
+     @discardableResult
+     private func prepareContentForPreviewMode() -> Task<Void, Never>? {
+         if previewMode == .text {
++            if let format = FileDocumentFormat(url: fileURL) {
++                showDocumentPreview(format)
++            }
+             return loadTextContent(replacingDirtyContent: false)
+         } else {
+             isFileUnavailable = !FileManager.default.fileExists(atPath: filePath)
+@@ -1896,7 +1905,8 @@
+         ) {
+             if let format = panel.documentFormat {
+                 DocumentSourcePreviewButton(showingPreview: panel.documentPreview != nil,
+-                                            format: format, toggle: panel.toggleDocumentPreview)
++                                            format: format, canEdit: panel.supportsDocumentEditing,
++                                            toggle: panel.toggleDocumentPreview)
+             }
+             if panel.previewMode == .text {
+                 PanelHeaderIconButton(
+--- a/Sources/Panels/MarkdownPanelView.swift
++++ b/Sources/Panels/MarkdownPanelView.swift
+@@ -288,14 +288,20 @@
+ struct DocumentSourcePreviewButton: View {
+     let showingPreview: Bool
+     let format: FileDocumentFormat
++    var canEdit = true
+     let toggle: () -> Void
++
++    private var title: String {
++        if !showingPreview { return String(localized: "markdown.mode.preview", defaultValue: "Preview") }
++        if canEdit { return String(localized: "filePreview.edit", defaultValue: "Edit") }
++        return String(localized: "markdown.mode.source", defaultValue: "Source")
++    }
+ 
+     var body: some View {
+         Button(action: toggle) {
+             Label(
+-                showingPreview ? String(localized: "markdown.mode.source", defaultValue: "Source")
+-                               : String(localized: "markdown.mode.preview", defaultValue: "Preview"),
+-                systemImage: showingPreview ? "doc.plaintext" : "eye"
++                title,
++                systemImage: showingPreview ? (canEdit ? "square.and.pencil" : "doc.plaintext") : "eye"
+             )
+             .labelStyle(.titleAndIcon)
+             .fixedSize()
+--- a/Resources/Localizable.xcstrings
++++ b/Resources/Localizable.xcstrings
+@@ -227354,6 +227354,65 @@
+         }
+       }
+     },
++    "filePreview.edit": {
++      "extractionState": "manual",
++      "localizations": {
++        "en": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "Edit"
++          }
++        },
++        "ja": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "編集"
++          }
++        },
++        "de": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "Bearbeiten"
++          }
++        },
++        "fr": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "Modifier"
++          }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "يحرر"
++          }
++        },
++        "es": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "Editar"
++          }
++        },
++        "zh-Hant": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "編輯"
++          }
++        },
++        "zh-Hans": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "编辑"
++          }
++        },
++        "ko": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "편집하다"
++          }
++        }
++      }
++    },
+     "filePreview.openExternally": {
+       "extractionState": "manual",
+       "localizations": {

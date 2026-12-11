@@ -1,0 +1,389 @@
+--- a/Sources/RightSidebarMode.swift
++++ b/Sources/RightSidebarMode.swift
+@@ -9,6 +9,7 @@
+     case dock
+     case machines
+     case customSidebar = "custom-sidebar"
++    case git
+ 
+     var label: String {
+         switch self {
+@@ -18,6 +19,7 @@
+         case .feed: return String(localized: "rightSidebar.mode.feed", defaultValue: "Feed")
+         case .dock: return String(localized: "rightSidebar.mode.dock", defaultValue: "Dock")
+         case .machines: return String(localized: "rightSidebar.mode.machines", defaultValue: "Cloud")
++        case .git: return "Git"
+         case .customSidebar: return String(localized: "rightSidebar.mode.customSidebar", defaultValue: "Custom")
+         }
+     }
+@@ -31,6 +33,7 @@
+         case .feed: return "dot.radiowaves.left.and.right"
+         case .dock: return "dock.rectangle"
+         case .machines: return "cloud"
++        case .git: return "point.3.connected.trianglepath.dotted"
+         case .customSidebar: return "wand.and.stars"
+         }
+     }
+@@ -43,7 +46,7 @@
+         case .feed: return .switchRightSidebarToFeed
+         case .dock: return .switchRightSidebarToDock
+         case .machines: return .switchRightSidebarToMachines
+-        case .customSidebar: return nil
++        case .customSidebar, .git: return nil
+         }
+     }
+ }
+--- a/Sources/RightSidebarMode+Availability.swift
++++ b/Sources/RightSidebarMode+Availability.swift
+@@ -5,6 +5,8 @@
+ extension RightSidebarMode {
+     static func from(cliArgument rawValue: String) -> RightSidebarMode? {
+         switch rawValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
++        case "git":
++            return .git
+         case "files":
+             return .files
+         case "find":
+@@ -97,7 +99,7 @@
+         devicesEnabled: Bool = false
+     ) -> Bool {
+         switch self {
+-        case .files, .find, .sessions:
++        case .files, .find, .sessions, .git:
+             return true
+         case .feed:
+             return feedEnabled
+--- a/Sources/RightSidebarMode+ProductFeature.swift
++++ b/Sources/RightSidebarMode+ProductFeature.swift
+@@ -2,8 +2,9 @@
+ 
+ extension RightSidebarMode {
+     /// The feature this right-sidebar tab counts as in product analytics.
+-    var productFeature: ProductFeature {
++    var productFeature: ProductFeature? {
+         switch self {
++        case .git: nil
+         case .files: .filesExplorer
+         case .find: .find
+         case .sessions: .vault
+--- a/Sources/FileExplorerState.swift
++++ b/Sources/FileExplorerState.swift
+@@ -63,7 +63,7 @@
+         set {
+             let previous = storedMode
+             setMode(newValue)
+-            if isVisible, storedMode != previous { ProductAnalytics.app.featureUsed(storedMode.productFeature) }
++            if isVisible, storedMode != previous, let feature = storedMode.productFeature { ProductAnalytics.app.featureUsed(feature) }
+         }
+     }
+ 
+@@ -119,7 +119,7 @@
+     /// auto-collapse sets `isVisible` directly and is not counted as use.
+     func setVisible(_ nextValue: Bool) {
+         guard isVisible != nextValue else { return }
+-        if nextValue { ProductAnalytics.app.featureUsed(storedMode.productFeature) }
++        if nextValue, let feature = storedMode.productFeature { ProductAnalytics.app.featureUsed(feature) }
+ 
+         // Suppress both SwiftUI transactions and AppKit/Core Animation implicit layout changes.
+         NSAnimationContext.beginGrouping()
+--- a/Sources/RightSidebarToolPanel.swift
++++ b/Sources/RightSidebarToolPanel.swift
+@@ -95,7 +95,7 @@
+         case .sessions:
+             guard let store = sessionIndexStoreStorage else { return }
+             syncSessionIndexRoot(from: workspace, store: store)
+-        case .feed, .dock, .machines, .customSidebar:
++        case .feed, .dock, .machines, .customSidebar, .git:
+             break
+         }
+     }
+@@ -136,7 +136,7 @@
+             guard let anchor = sessionIndexFocusAnchorView,
+                   let window = anchor.window else { return }
+             _ = window.makeFirstResponder(anchor)
+-        case .feed, .dock, .machines, .customSidebar:
++        case .feed, .dock, .machines, .customSidebar, .git:
+             break
+         }
+     }
+@@ -158,7 +158,7 @@
+         case .sessions:
+             guard sessionIndexFocusAnchorView?.ownsKeyboardFocus(responder) == true else { return nil }
+             return .panel
+-        case .feed, .dock, .machines, .customSidebar:
++        case .feed, .dock, .machines, .customSidebar, .git:
+             return nil
+         }
+     }
+@@ -283,7 +283,7 @@
+                     coderouterStore: panel.coderouterStore
+                 )
+             }
+-        case .feed, .dock, .customSidebar:
++        case .feed, .dock, .customSidebar, .git:
+             EmptyView()
+         }
+     }
+--- a/Sources/MainWindowFocusController.swift
++++ b/Sources/MainWindowFocusController.swift
+@@ -127,7 +127,7 @@
+             fileExplorerHost = host
+         case .find:
+             fileSearchHost = host
+-        case .sessions, .feed, .dock, .machines, .customSidebar:
++        case .sessions, .feed, .dock, .machines, .customSidebar, .git:
+             break
+         }
+         focusRegisteredRightSidebarEndpointIfNeeded(mode: mode)
+@@ -747,7 +747,7 @@
+             return .outline
+         case .find:
+             return .searchField
+-        case .sessions, .machines, .customSidebar:
++        case .sessions, .machines, .customSidebar, .git:
+             return .host
+         case .feed:
+             return focusFirstItem ? .firstItem : .host
+@@ -767,7 +767,7 @@
+             return fileSearchHost?.focusSearchField() == true
+         case .sessions, .customSidebar:
+             return mode == .customSidebar ? focusFallbackRightSidebarHost() : false
+-        case .machines:
++        case .machines, .git:
+             return focusFallbackRightSidebarHost()
+         case .feed:
+             if target == .firstItem {
+--- a/Sources/ContentView+RightSidebarCommandPalette.swift
++++ b/Sources/ContentView+RightSidebarCommandPalette.swift
+@@ -182,6 +182,8 @@
+             return "palette.showRightSidebarDock"
+         case .machines:
+             return "palette.showRightSidebarMachines"
++        case .git:
++            return "palette.showRightSidebarGit"
+         case .customSidebar:
+             return "palette.showRightSidebarCustomSidebar"
+         }
+@@ -208,7 +210,7 @@
+             return "palette.openVaultPane"
+         case .machines:
+             return "palette.openCloudPane"
+-        case .feed, .dock, .customSidebar:
++        case .feed, .dock, .customSidebar, .git:
+             return nil
+         }
+     }
+@@ -223,7 +225,7 @@
+             return String(localized: "command.openVaultPane.title", defaultValue: "Open Vault as Pane")
+         case .machines:
+             return String(localized: "command.openCloudPane.title", defaultValue: "Open Cloud as Pane")
+-        case .feed, .dock, .customSidebar:
++        case .feed, .dock, .customSidebar, .git:
+             return nil
+         }
+     }
+--- a/Sources/RightSidebarPanelView.swift
++++ b/Sources/RightSidebarPanelView.swift
+@@ -30,7 +30,7 @@
+         switch mode {
+         case .files, .find:
+             return true
+-        case .sessions, .feed, .dock, .machines, .customSidebar:
++        case .sessions, .feed, .dock, .machines, .customSidebar, .git:
+             return false
+         }
+     }
+@@ -171,7 +171,7 @@
+                 .rightSidebarChromeBottomBorder(
+                     backgroundColor: windowAppearance.resolvedChromeBackgroundColor
+                 )
+-            if devKitNavigation, let workspace = tabManager.selectedWorkspace {
++            if (devKitNavigation || fileExplorerState.mode == .git), let workspace = tabManager.selectedWorkspace {
+                 DevKitRightSidebarTools(workspace: workspace, state: fileExplorerState) {
+                     contentForMode
+                 }
+@@ -494,6 +494,8 @@
+                     activationCoordinator: cloudActivationCoordinator,
+                     coderouterStore: tabManager.coderouterAccountStore
+                 )
++            case .git:
++                Text("ワークスペースを選択してください。")
+             case .customSidebar:
+                 customSidebarPanel
+             }
+--- a/cmuxTests/DevicesSidebarModeTests.swift
++++ b/cmuxTests/DevicesSidebarModeTests.swift
+@@ -88,15 +88,15 @@
+         #expect(RightSidebarMode.machines.isAvailable(feedEnabled: false, machinesEnabled: false) == false, "callers that predate Devices see it hidden")
+         #expect(
+             RightSidebarMode.availableModes(feedEnabled: false, machinesEnabled: true, devicesEnabled: true)
+-                == [.files, .find, .sessions, .dock, .machines]
++                == [.files, .find, .sessions, .dock, .machines, .git]
+         )
+         #expect(
+             RightSidebarMode.availableModes(feedEnabled: true, machinesEnabled: false, devicesEnabled: true)
+-                == [.files, .find, .sessions, .feed, .dock]
++                == [.files, .find, .sessions, .feed, .dock, .git]
+         )
+         #expect(
+             RightSidebarMode.availableModes(feedEnabled: false, machinesEnabled: true)
+-                == [.files, .find, .sessions, .dock, .machines]
++                == [.files, .find, .sessions, .dock, .machines, .git]
+         )
+     }
+ 
+--- a/cmuxTests/MachinesPanelModelTests.swift
++++ b/cmuxTests/MachinesPanelModelTests.swift
+@@ -192,11 +192,11 @@
+         )
+         XCTAssertEqual(
+             RightSidebarMode.availableModes(feedEnabled: false, machinesEnabled: true),
+-            [.files, .find, .sessions, .dock, .machines]
++            [.files, .find, .sessions, .dock, .machines, .git]
+         )
+         XCTAssertEqual(
+             RightSidebarMode.availableModes(feedEnabled: false, machinesEnabled: false),
+-            [.files, .find, .sessions, .dock]
++            [.files, .find, .sessions, .dock, .git]
+         )
+     }
+ 
+--- a/cmuxTests/RightSidebarTabCustomizationTests.swift
++++ b/cmuxTests/RightSidebarTabCustomizationTests.swift
+@@ -22,6 +22,7 @@
+         suiteName = "RightSidebarTabCustomizationTests-\(UUID().uuidString)"
+         defaults = UserDefaults(suiteName: suiteName)
+         defaults.removePersistentDomain(forName: suiteName)
++        defaults.set(false, forKey: DevKitNavigation.preferenceKey)
+     }
+ 
+     override func tearDown() {
+@@ -41,10 +42,15 @@
+ 
+     // MARK: - Ordering and visibility
+ 
++    func testDevKitShowsFilesVaultAndGitByDefault() {
++        defaults.set(true, forKey: DevKitNavigation.preferenceKey)
++        XCTAssertEqual(RightSidebarMode.visibleModes(defaults: defaults), [.files, .sessions, .git])
++    }
++
+     func testDefaultOrderIsCanonical() {
+         XCTAssertEqual(
+             RightSidebarTabPreferences.orderedModes(defaults: defaults),
+-            [.files, .find, .sessions, .feed, .dock, .machines]
++            [.files, .find, .sessions, .feed, .dock, .machines, .git]
+         )
+     }
+ 
+@@ -52,7 +58,7 @@
+         defaults.set(["machines", "bogus", "files", "custom-sidebar"], forKey: RightSidebarTabPreferences.orderKey)
+         XCTAssertEqual(
+             RightSidebarTabPreferences.orderedModes(defaults: defaults),
+-            [.machines, .files, .find, .sessions, .feed, .dock]
++            [.machines, .files, .find, .sessions, .feed, .dock, .git]
+         )
+     }
+ 
+@@ -61,7 +67,7 @@
+         XCTAssertTrue(RightSidebarTabPreferences.setHidden(true, mode: .find, defaults: defaults))
+         XCTAssertEqual(
+             RightSidebarMode.visibleModes(defaults: defaults),
+-            [.files, .sessions, .feed, .dock, .machines]
++            [.files, .sessions, .feed, .dock, .machines, .git]
+         )
+     }
+ 
+@@ -69,6 +75,7 @@
+         // Hide every tab except Sessions through the regular tab-visibility
+         // control; the Dock is no longer beta-gated.
+         XCTAssertTrue(RightSidebarTabPreferences.setHidden(true, mode: .files, defaults: defaults))
++        XCTAssertTrue(RightSidebarTabPreferences.setHidden(true, mode: .git, defaults: defaults))
+         XCTAssertTrue(RightSidebarTabPreferences.setHidden(true, mode: .find, defaults: defaults))
+         XCTAssertTrue(RightSidebarTabPreferences.setHidden(true, mode: .machines, defaults: defaults))
+         XCTAssertTrue(RightSidebarTabPreferences.setHidden(true, mode: .dock, defaults: defaults))
+@@ -83,7 +90,7 @@
+         RightSidebarTabPreferences.move(.machines, offset: -5, defaults: defaults)
+         XCTAssertEqual(
+             RightSidebarTabPreferences.orderedModes(defaults: defaults),
+-            [.machines, .files, .find, .sessions, .feed, .dock]
++            [.machines, .files, .find, .sessions, .feed, .dock, .git]
+         )
+         RightSidebarTabPreferences.move(.machines, offset: -1, defaults: defaults)
+         XCTAssertEqual(
+@@ -104,7 +111,7 @@
+         )
+         XCTAssertEqual(
+             RightSidebarTabPreferences.orderedModes(defaults: defaults),
+-            [.machines, .files, .find, .feed, .sessions, .dock],
++            [.machines, .files, .find, .feed, .sessions, .dock, .git],
+             "hidden Feed keeps its 4th slot while the displayed tabs permute around it"
+         )
+     }
+@@ -179,7 +186,7 @@
+         RightSidebarTabPreferences.resetToDefaults(defaults: defaults)
+         XCTAssertEqual(
+             RightSidebarTabPreferences.orderedModes(defaults: defaults),
+-            [.files, .find, .sessions, .feed, .dock, .machines]
++            [.files, .find, .sessions, .feed, .dock, .machines, .git]
+         )
+         XCTAssertTrue(RightSidebarTabPreferences.hiddenModes(defaults: defaults).isEmpty)
+     }
+@@ -194,7 +201,7 @@
+         XCTAssertTrue(RightSidebarTabPreferences.setHidden(true, mode: .dock, defaults: defaults))
+         XCTAssertEqual(
+             RightSidebarMode.visibleModes(defaults: defaults),
+-            [.files, .find, .sessions, .machines]
++            [.files, .find, .sessions, .machines, .git]
+         )
+         XCTAssertEqual(
+             KeyboardShortcutSettings.rightSidebarPositionalDefaultShortcut(for: .machines, defaults: defaults),
+--- a/cmuxTests/RightSidebarCommandPaletteTests.swift
++++ b/cmuxTests/RightSidebarCommandPaletteTests.swift
+@@ -63,7 +63,7 @@
+             let contributionsByID = Dictionary(uniqueKeysWithValues: contributions.map { ($0.commandId, $0) })
+             let context = CommandPaletteContextSnapshot()
+ 
+-            for mode in RightSidebarMode.availableModes() {
++            for mode in RightSidebarMode.availableModes() where mode.shortcutAction != nil {
+                 let commandID = ContentView.commandPaletteRightSidebarModeCommandID(mode)
+                 let contribution = try XCTUnwrap(
+                     contributionsByID[commandID],
+--- a/cmuxTests/FileExplorerGitStatusProviderTests.swift
++++ b/cmuxTests/FileExplorerGitStatusProviderTests.swift
+@@ -9,6 +9,36 @@
+ 
+ @Suite(.serialized)
+ struct FileExplorerGitStatusProviderTests {
++    @Test @MainActor
++    func gitSidebarFollowsTheRepoRootAndKeepsPorcelainPaths() async throws {
++        let repo = try Self.makeTemporaryDirectory().resolvingSymlinksInPath()
++        defer { try? FileManager.default.removeItem(at: repo) }
++        let nested = repo.appendingPathComponent("nested")
++        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
++        let location = DevKitGitGraph.Location(directory: nested.path, guestSession: nil)
++        func read() async throws -> DevKitGitChanges? {
++            try await DevKitGitChanges.read(location: location, remote: nil, guest: nil)
++        }
++        let outside = try await read()
++        #expect(outside == nil)
++        try Self.initializeRepo(at: repo)
++        let clean = try await read()
++        #expect(clean.map { ($0.root as NSString).lastPathComponent } == repo.lastPathComponent)
++        #expect(clean?.files.isEmpty == true)
++        try "one".write(to: repo.appendingPathComponent("before"), atomically: true, encoding: .utf8)
++        try Self.runGit(["add", "before"], in: repo)
++        try Self.runGit(["commit", "-m", "initial"], in: repo)
++        try Self.runGit(["mv", "before", "after"], in: repo)
++        let name = "日本語's\nfile.txt"
++        try "two".write(to: nested.appendingPathComponent(name), atomically: true, encoding: .utf8)
++        let result = try await read()
++        let files = try #require(result?.files)
++        #expect(files.count == 2)
++        #expect(files.first { $0.path == "after" }?.originalPath == "before")
++        #expect(files.first { $0.path == "after" }?.status == "R ")
++        #expect(files.first { $0.path == "nested/" + name }?.status == "??")
++    }
++
+     @Test
+     func statusQueryDoesNotRefreshGitIndex() throws {
+         let repoURL = try Self.makeTemporaryDirectory()

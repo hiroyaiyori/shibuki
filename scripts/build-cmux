@@ -1,0 +1,162 @@
+#!/bin/bash
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+pin=12023d89feb5425c766ba05e8d8e4cfc176e3991
+repo="$root/.build/cmux-$pin"
+sources=(Sources/RemoteTerminalFilePreviewCoordinator.swift Sources/GhosttyTerminalView.swift scripts/reload.sh Sources/CmuxConfigActionDefinition.swift Sources/CmuxConfigExecutor.swift scripts/build-cmux-cua.sh scripts/setup.sh)
+stamps=("$repo/.git/devkit-preview.sha256" "$repo/.git/devkit-terminal-view.sha256" "$repo/.git/devkit-reload.sha256" "$repo/.git/devkit-action-definition.sha256" "$repo/.git/devkit-action-executor.sha256" "$repo/.git/devkit-cua-rust.sha256" "$repo/.git/devkit-setup-rust.sha256")
+ui_patch="$root/native-click/local-development-ui.patch"
+while IFS= read -r src; do
+  sources+=("$src")
+  stamps+=("$repo/.git/devkit-ui-${src//\//_}.sha256")
+done < <(sed -n 's|^--- a/||p' "$ui_patch")
+nav_patch="$root/native-click/workspace-navigation.patch"
+while IFS= read -r src; do
+  for known in "${sources[@]}"; do
+    [[ "$src" == "$known" ]] && continue 2
+  done
+  sources+=("$src")
+  stamps+=("$repo/.git/devkit-nav-${src//\//_}.sha256")
+done < <(sed -n 's|^--- a/||p' "$nav_patch" "$root/native-click/container-groups.patch" "$root/native-click/file-navigation.patch" "$root/native-click/sidebar-tools.patch" "$root/native-click/right-sidebar-tools.patch" "$root/native-click/ssh-wake-reconnect.patch" "$root/native-click/guest-download.patch" "$root/native-click/markdown-file-preview.patch" "$root/native-click/html-file-preview.patch" "$root/native-click/remote-text-edit.patch" "$root/native-click/file-editor-vim.patch" "$root/native-click/vim-commands.patch" "$root/native-click/vimrc-host-click.patch" "$root/native-click/side-preview.patch" "$root/native-click/document-preview-first.patch" "$root/native-click/git-sidebar.patch" "$root/native-click/shibuki-interface.patch")
+case "${1:-}" in
+  ""|--prepare-only) ;;
+  --launch-built) exec "$root/scripts/open-built-cmux" ;;
+  *) echo "Usage: $0 [--prepare-only|--launch-built]" >&2; exit 2 ;;
+esac
+# Public GitHub dependencies do not require the developer's saved credentials.
+git_setting=${GIT_CONFIG_COUNT:-0}
+export "GIT_CONFIG_KEY_${git_setting}=credential.https://github.com.helper"
+export "GIT_CONFIG_VALUE_${git_setting}="
+export GIT_CONFIG_COUNT=$((git_setting + 1)) GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/usr/bin/false
+if [[ ${1:-} != --prepare-only ]] && ! xcodebuild -version >/dev/null 2>&1; then
+  if [[ -z ${DEVELOPER_DIR:-} && -d /Applications/Xcode.app/Contents/Developer ]]; then
+    export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+  fi
+  xcodebuild -version || { echo "Set DEVELOPER_DIR to the developer directory of a full Xcode installation." >&2; exit 1; }
+fi
+mkdir -p "$root/.build"
+stage=$(mktemp -d "$root/.build/prepare.XXXXXXXX")
+trap 'rm -rf "$stage"' EXIT
+if [[ ! -d "$repo/.git" ]]; then
+  git init -q "$stage/cmux"
+  git -C "$stage/cmux" remote add origin https://github.com/manaflow-ai/cmux.git
+  git -C "$stage/cmux" fetch --depth 1 origin "$pin"
+  git -C "$stage/cmux" checkout -q --detach "$pin"
+  mv "$stage/cmux" "$repo"
+fi
+[[ $(git -C "$repo" rev-parse HEAD) == "$pin" ]] || { echo "Unexpected cmux revision in $repo" >&2; exit 1; }
+bonsplit="$repo/vendor/bonsplit"
+if [[ ! -e "$bonsplit/.git" ]]; then
+  git -C "$repo" submodule update --init --depth 1 -- vendor/bonsplit
+fi
+[[ $(git -C "$bonsplit" rev-parse HEAD) == $(git -C "$repo" rev-parse HEAD:vendor/bonsplit) ]] || {
+  echo "Unexpected Bonsplit revision in $bonsplit" >&2; exit 1;
+}
+mkdir -p "$stage"/{original,patched}/{Sources,scripts}
+git init -q "$stage/patched"
+for src in "${sources[@]}"; do
+  mkdir -p "$stage/original/$(dirname "$src")" "$stage/patched/$(dirname "$src")"
+  if [[ $src == vendor/bonsplit/* ]]; then
+    git -C "$bonsplit" show "HEAD:${src#vendor/bonsplit/}" > "$stage/original/$src"
+  else
+    git -C "$repo" show "HEAD:$src" > "$stage/original/$src"
+  fi
+  cp "$stage/original/$src" "$stage/patched/$src"
+done
+chmod +x "$stage"/{original,patched}/scripts/{reload,build-cmux-cua,setup}.sh
+git -C "$stage/patched" apply "$root/native-click/cmux-0.65.2.patch"
+git -C "$stage/patched" apply "$root/native-click/public-packages.patch"
+git -C "$stage/patched" apply "$root/native-click/git-graph.patch"
+git -C "$stage/patched" apply "$root/native-click/cua-rust.patch"
+git -C "$stage/patched" apply "$ui_patch"
+git -C "$stage/patched" apply "$nav_patch"
+git -C "$stage/patched" apply "$root/native-click/container-groups.patch"
+git -C "$stage/patched" apply "$root/native-click/file-navigation.patch"
+git -C "$stage/patched" apply "$root/native-click/container-pane-restore.patch"
+git -C "$stage/patched" apply "$root/native-click/sidebar-tools.patch"
+git -C "$stage/patched" apply "$root/native-click/right-sidebar-tools.patch"
+git -C "$stage/patched" apply "$root/native-click/ssh-wake-reconnect.patch"
+git -C "$stage/patched" apply "$root/native-click/guest-download.patch"
+git -C "$stage/patched" apply "$root/native-click/unified-preview.patch"
+git -C "$stage/patched" apply "$root/native-click/markdown-file-preview.patch"
+git -C "$stage/patched" apply "$root/native-click/html-file-preview.patch"
+git -C "$stage/patched" apply "$root/native-click/remote-text-edit.patch"
+git -C "$stage/patched" apply "$root/native-click/file-editor-vim.patch"
+git -C "$stage/patched" apply "$root/native-click/vim-commands.patch"
+git -C "$stage/patched" apply "$root/native-click/vimrc-host-click.patch"
+git -C "$stage/patched" apply "$root/native-click/side-preview.patch"
+git -C "$stage/patched" apply "$root/native-click/document-preview-first.patch"
+git -C "$stage/patched" apply "$root/native-click/git-sidebar.patch"
+git -C "$stage/patched" apply "$root/native-click/shibuki-interface.patch"
+cat "$root/native-click/NmuxVimRCFile.swift" >> "$stage/patched/Packages/macOS/CmuxSettingsUI/Sources/CmuxSettingsUI/Sections/AppSection.swift"
+cat "$root/native-click/NmuxVimRCFile.swift" "$root/native-click/FileEditorVimRC.swift" "$root/native-click/FileEditorVim.swift" "$root/native-click/VimEditorHost.swift" >> "$stage/patched/Sources/Panels/FilePreviewTextEditor.swift"
+cat "$root/native-click/RemoteTextWriter.swift" >> "$stage/patched/Sources/FileExplorerStore.swift"
+cat "$root/native-click/HTMLFilePreview.swift" >> "$stage/patched/Sources/Panels/FilePreviewPanel.swift"
+cat "$root/native-click/TemporaryPreview.swift" "$root/native-click/WorkspaceNavigation.swift" "$root/native-click/ContainerGroups.swift" "$root/native-click/RemoteFiles.swift" "$root/native-click/GitSidebar.swift" >> "$stage/patched/Sources/WorkspacePresentationModeContentTopPaddingModifier.swift"
+cat "$root/native-click/WorkspacePathPreview.swift" >> "$stage/patched/${sources[0]}"
+cat "$root/native-click/TerminalGridPath.swift" >> "$stage/patched/${sources[1]}"
+cat "$root/native-click/GitGraphPreview.swift" >> "$stage/patched/Sources/CmuxConfigExecutor.swift"
+
+# Check all files for independent edits before replacing any of them.
+for index in "${!sources[@]}"; do
+  src=${sources[$index]}
+  stamp=${stamps[$index]}
+  if ! cmp -s "$repo/$src" "$stage/patched/$src" && ! cmp -s "$repo/$src" "$stage/original/$src"; then
+    digest=$(shasum -a 256 "$repo/$src" | cut -d' ' -f1)
+    if [[ ! -f "$stamp" || $(cat "$stamp") != "$digest" ]]; then
+      echo "Independent changes in $repo/$src. Keep them before rebuilding." >&2
+      exit 1
+    fi
+  fi
+done
+for index in "${!sources[@]}"; do
+  src=${sources[$index]}
+  if ! cmp -s "$repo/$src" "$stage/patched/$src"; then
+    mv "$stage/patched/$src" "$repo/$src"
+  fi
+  shasum -a 256 "$repo/$src" | cut -d' ' -f1 > "${stamps[$index]}"
+done
+if [[ ${1:-} == --prepare-only ]]; then
+  echo "$repo"
+  exit 0
+fi
+cd "$repo"
+if ! xcrun metal --version >/dev/null 2>&1; then
+  xcodebuild -downloadComponent MetalToolchain
+fi
+# Fetch the pinned submodules without their full development history.
+git submodule update --init --recursive --depth 1 --jobs 4
+source scripts/ghostty-zig-version.sh
+required_zig=$(ghostty_minimum_zig_version "$repo")
+if ! ghostty_zig_version_is_compatible "$(zig version 2>/dev/null || true)" "$required_zig"; then
+  zig_env="$root/.build/zig-$required_zig"
+  if [[ ! -x "$zig_env/bin/python" ]]; then
+    python3 -m venv "$zig_env"
+  fi
+  zig_dir=$("$zig_env/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib") + "/ziglang")')
+  if [[ ! -x "$zig_dir/zig" || $("$zig_dir/zig" version) != "$required_zig" ]]; then
+    "$zig_env/bin/python" -m pip install --only-binary=:all: "ziglang==$required_zig"
+  fi
+  export PATH="$zig_dir:$PATH"
+fi
+release_app=/Applications/cmux.app
+release_client="$release_app/Contents/Resources/bin/cmux-tui"
+if [[ -z ${CMUX_TUI_CLIENT_LOCAL:-} && -z ${CMUX_TUI_CLIENT_MANIFEST_URL:-} && -x "$release_client" ]] &&
+   [[ $(plutil -extract CFBundleShortVersionString raw "$release_app/Contents/Info.plist") == 0.65.2 ]]; then
+  export CMUX_TUI_CLIENT_LOCAL="$release_client"
+fi
+export CMUX_GHOSTTYKIT_CACHE_DIR="${CMUX_GHOSTTYKIT_CACHE_DIR:-$root/.build/ghosttykit-cache}"
+./scripts/setup.sh
+derived="${CMUX_DERIVED_DATA:-$root/.build/xcode-derived}"
+tag=devkit-preview
+if [[ -x "$release_app/Contents/Resources/bin/ghostty" ]] &&
+   [[ $(plutil -extract CFBundleShortVersionString raw "$release_app/Contents/Info.plist") == 0.65.2 ]]; then
+  candidate=$(plutil -extract CMUXRemoteDaemonManifestJSON raw "$release_app/Contents/Info.plist" 2>/dev/null || true)
+  if [[ -n "$candidate" ]] && python3 -c 'import json,sys; sys.exit(json.load(sys.stdin).get("releaseTag") != "v0.65.2.2")' <<<"$candidate"; then
+    export CMUX_SKIP_ZIG_BUILD=1
+  fi
+fi
+# Build the standalone bundle without the cmux team's automated sign-in.
+CMUX_DEV_BACKEND_MODE=local CMUX_DEV_CLOUD_ENABLED=0 ./scripts/reload.sh \
+  --tag "$tag" --derived-data "$derived" --no-global-cli-links
+exec "$root/scripts/open-built-cmux"
