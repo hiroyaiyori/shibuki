@@ -1,0 +1,191 @@
+--- a/cmuxTests/TabManagerUnitTests.swift
++++ b/cmuxTests/TabManagerUnitTests.swift
+@@ -2252,6 +2252,69 @@
+             XCTAssertEqual(promptCount, 2)
+             XCTAssertNotNil(workspace.panels[initialPanelId])
+         }
++    }
++
++    func testCommandClickDirectoryOpensOneReusableFileTabOnRight() throws {
++        let manager = TabManager()
++        let workspace = try XCTUnwrap(manager.selectedWorkspace)
++        let terminal = try XCTUnwrap(workspace.focusedPanelId)
++        let source = try XCTUnwrap(workspace.paneId(forPanelId: terminal))
++        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + " 日本.v1")
++        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
++        defer { try? FileManager.default.removeItem(at: folder) }
++        let suite = UUID().uuidString
++        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
++        defer { defaults.removePersistentDomain(forName: suite) }
++        defaults.set(true, forKey: DevKitNavigation.preferenceKey)
++        for _ in 0..<2 {
++            workspace.focusPanel(terminal)
++            XCTAssertTrue(CommandClickFileOpenRouter.openInCmux(workspace: workspace, sourcePanelId: terminal,
++                filePath: folder.path, defaults: defaults))
++            let tab = try XCTUnwrap(workspace.focusedPanelId)
++            XCTAssertEqual((workspace.panels[tab] as? RightSidebarToolPanel)?.mode, .files)
++            XCTAssertEqual(DevKitPreviews.shared.directory(for: tab, in: workspace), folder.path)
++            XCTAssertNotEqual(workspace.paneId(forPanelId: tab), source)
++            XCTAssertEqual(workspace.effectiveSelectedPanelId(inPane: source), terminal)
++            XCTAssertEqual(workspace.panels.count, 2)
++        }
++    }
++
++    func testRemoteDirectoryNeedsNeitherMediaBridgeNorFileDownload() async throws {
++        let manager = TabManager()
++        let workspace = try XCTUnwrap(manager.selectedWorkspace)
++        let terminal = try XCTUnwrap(workspace.focusedPanelId)
++        let pane = try XCTUnwrap(workspace.paneId(forPanelId: terminal))
++        let config = WorkspaceRemoteConfiguration(destination: "test.invalid", port: nil, identityFile: nil,
++            sshOptions: [], localProxyPort: nil, relayPort: 64015, relayID: String(repeating: "a", count: 16),
++            relayToken: String(repeating: "b", count: 64), localSocketPath: "/tmp/cmux-debug-test.sock",
++            terminalStartupCommand: "ssh test.invalid")
++        XCTAssertTrue(workspace.configureRemoteConnection(config, autoConnect: false))
++        let remote = try XCTUnwrap(workspace.remoteConfiguration)
++        let provider = SSHFileExplorerProvider(destination: remote.destination, port: nil, identityFile: nil,
++            sshOptions: [], displayTarget: remote.destination, homePath: "/", isAvailable: true)
++        let entry = DevKitRemotePreview.Entry(path: "/app/資料.mp4", directory: true)
++        let guest = DevKitContainerTarget(host: remote.destination, container: String(repeating: "c", count: 64),
++            name: "guest", root: "/app", home: "/", program: "/nmux-guest", port: 0, key: "")
++        try await DevKitRemotePreview.open(entry, guest: nil, remote: remote, provider: provider,
++            workspace: workspace, pane: pane, isCurrent: { false })
++        XCTAssertEqual(workspace.panels.count, 1)
++        let other = DevKitContainerTarget(host: remote.destination, container: String(repeating: "d", count: 64),
++            name: "other", root: "/app", home: "/", program: "/nmux-guest", port: 0, key: "")
++        var guestTab: UUID?
++        for target in [nil, guest, other, guest] {
++            workspace.focusPanel(terminal)
++            try await DevKitRemotePreview.open(entry, guest: target, remote: remote, provider: provider,
++                workspace: workspace, pane: pane, isCurrent: { true })
++            let tab = try XCTUnwrap(workspace.focusedPanelId)
++            XCTAssertEqual((workspace.panels[tab] as? RightSidebarToolPanel)?.mode, .files)
++            XCTAssertEqual(DevKitContainerGroups.shared.target(workspace, tab), target)
++            XCTAssertEqual(DevKitPreviews.shared.directory(for: tab, in: workspace), entry.path)
++            if target == guest {
++                if let guestTab { XCTAssertEqual(tab, guestTab) }
++                guestTab = tab
++            }
++        }
++        XCTAssertEqual(workspace.panels.count, 4)
+     }
+
+     func testTemporaryFileStaysSelectedAcrossPanesUntilItsOwnPaneSelectsAnotherTab() throws {
+--- a/Sources/TerminalLinkOpenCoordinator.swift
++++ b/Sources/TerminalLinkOpenCoordinator.swift
+@@ -109,6 +109,12 @@
+
+             if reference.line == nil, TerminalFolderOpener.isFolder(reference.path) {
+                 log("link.openURL resolvedAsFolder=\(reference.path)")
++                // The runtime holds Ghostty's lock. Use the same deferred route as files.
++                if DevKitNavigation.isEnabled(defaults: defaults), let source = request.sourcePanelId,
++                   container?.deferTerminalFileLinkOpen(sourcePanelId: source, filePath: reference.path,
++                       fallback: { TerminalFolderOpener.open(reference.path) }) == true {
++                    return true
++                }
+                 TerminalFolderOpener.open(reference.path)
+                 return true
+             }
+--- a/Sources/CommandClickFileOpenRouter.swift
++++ b/Sources/CommandClickFileOpenRouter.swift
+@@ -20,8 +20,11 @@
+         defaults: UserDefaults = .standard
+     ) -> Bool {
+         if DevKitNavigation.isEnabled(defaults: defaults), !workspace.usesRemoteDirectoryProvenance,
+-           shouldRouteInCmux(path: filePath, defaults: defaults),
+            let pane = workspace.paneId(forPanelId: sourcePanelId) {
++            if TerminalFolderOpener.isFolder(filePath) {
++                return DevKitDirectory.open(filePath, in: workspace, from: pane, remote: nil, guest: nil)
++            }
++            guard shouldRouteInCmux(path: filePath, defaults: defaults) else { return false }
+             let previews = DevKitPreviews.shared
+             if previews.focusExisting(workspace, pane: pane, origin: "local", path: filePath) { return true }
+             if TerminalHTMLFileBrowserAction(defaults: defaults).open(
+@@ -103,7 +106,8 @@
+                 fallback?()
+                 return
+             }
+-            guard shouldRouteInCmux(path: filePath, defaults: defaults) else {
++            guard shouldRouteInCmux(path: filePath, defaults: defaults)
++                    || (DevKitNavigation.isEnabled(defaults: defaults) && TerminalFolderOpener.isFolder(filePath)) else {
+                 fallback?()
+                 return
+             }
+--- a/Sources/RightSidebarToolPanel.swift
++++ b/Sources/RightSidebarToolPanel.swift
+@@ -27,6 +27,15 @@
+     private var rootSyncTask: Task<Void, Never>?
+     private var rootSyncGeneration: UInt64 = 0
+
++    @Published private(set) var directory: DevKitDirectory?
++    fileprivate var directoryWorkspace: Workspace? { workspace }
++
++    func showDirectory(_ location: DevKitDirectory) {
++        directory = location
++        workspace?.setPanelCustomTitle(panelId: id, title: (location.path as NSString).lastPathComponent,
++            propagateToRemoteTmux: false, propagateToCloud: false)
++    }
++
+     init(workspace: Workspace, mode: RightSidebarMode) {
+         self.id = UUID()
+         self.mode = mode
+@@ -67,7 +76,7 @@
+         return store
+     }
+
+-    var displayTitle: String { mode.label }
++    var displayTitle: String { directory.map { ($0.path as NSString).lastPathComponent } ?? mode.label }
+     var displayIcon: String? { mode.symbolName }
+
+     func reattach(to workspace: Workspace) {
+@@ -235,15 +244,21 @@
+     private var content: some View {
+         switch panel.mode {
+         case .files:
+-            FileExplorerPanelView(
+-                store: panel.fileExplorerStore,
+-                state: panel.fileExplorerState,
+-                onOpenFilePreview: panel.openFilePreview,
+-                presentation: .files,
+-                placement: .pane,
+-                onFocus: requestPanelFocusIfNeeded,
+-                onContainerChange: panel.attachFileExplorerContainer
+-            )
++            if let directory = panel.directory {
++                if let workspace = panel.directoryWorkspace {
++                    DevKitDirectoryTab(workspace: workspace, panel: panel, directory: directory)
++                }
++            } else {
++                FileExplorerPanelView(
++                    store: panel.fileExplorerStore,
++                    state: panel.fileExplorerState,
++                    onOpenFilePreview: panel.openFilePreview,
++                    presentation: .files,
++                    placement: .pane,
++                    onFocus: requestPanelFocusIfNeeded,
++                    onContainerChange: panel.attachFileExplorerContainer
++                )
++            }
+         case .find:
+             FileExplorerPanelView(
+                 store: panel.fileExplorerStore,
+--- a/Sources/Workspace.swift
++++ b/Sources/Workspace.swift
+@@ -774,7 +774,8 @@
+             agentSessionSnapshot = nil
+             projectSnapshot = nil
+         case .rightSidebarTool:
+-            guard let toolPanel = panel as? RightSidebarToolPanel else { return nil }
++            // A mode-only snapshot would reopen a directory tab on the wrong filesystem.
++            guard let toolPanel = panel as? RightSidebarToolPanel, toolPanel.directory == nil else { return nil }
+             terminalSnapshot = nil
+             browserSnapshot = nil
+             markdownSnapshot = nil
+@@ -10892,7 +10893,7 @@
+         guard !isRetiredFromOwningTabManager else { return nil }
+         guard mode.canOpenAsPane, mode.isAvailable() else { return nil }
+         for (existingId, panel) in panels {
+-            guard let toolPanel = panel as? RightSidebarToolPanel,
++            guard let toolPanel = panel as? RightSidebarToolPanel, toolPanel.directory == nil,
+                   toolPanel.mode == mode else {
+                 continue
+             }

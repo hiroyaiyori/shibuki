@@ -11,6 +11,7 @@ struct DevKitRemoteFiles: View {
     @Binding var root: String?
     @Binding var query: String
     let showsGit: Bool
+    var directoryPanelID: UUID? = nil
     @State private var generation = 0
     @State private var previewTask: Task<Void, Never>?
     @State private var pendingPath: String?
@@ -88,6 +89,7 @@ struct DevKitRemoteFiles: View {
                 if let suggested, suggested.hasPrefix("/") { start = suggested }
                 else { start = try await provider?.resolveHomePath() ?? NSHomeDirectory() }
                 try Task.checkCancellation()
+                guard root == nil else { return }
                 root = start
                 message = nil
             } catch { if !Task.isCancelled { message = error.localizedDescription } }
@@ -112,6 +114,9 @@ struct DevKitRemoteFiles: View {
                event.timestamp >= lastFileClick,
                event.timestamp - lastFileClick <= NSEvent.doubleClickInterval { return }
             lastFileClick = event.timestamp
+        }
+        if let directoryPanelID, workspace.focusedPanelId != directoryPanelID {
+            workspace.focusPanel(directoryPanelID)
         }
         guard pendingPath != path, let pane = workspace.bonsplitController.focusedPaneId else { return }
         previewTask?.cancel()
@@ -223,13 +228,20 @@ enum DevKitRemotePreview {
             !Task.isCancelled && !ManagedFileTransferPolicy.isDisabled && isCurrent()
                 && !workspace.isRetiredFromOwningTabManager && workspace.owningTabManager?.selectedTabId == workspace.id
         }
-        guard active(), !previews.focusExisting(workspace, pane: pane, origin: origin, path: path) else { return }
+        guard active() else { return }
+        if entry.directory {
+            guard DevKitDirectory.open(path, in: workspace, from: pane, remote: remote, guest: guest) else {
+                throw FileExplorerError.providerUnavailable
+            }
+            return
+        }
+        guard !previews.focusExisting(workspace, pane: pane, origin: origin, path: path) else { return }
         let id: UUID
-        if let guest, guest.port > 0, entry.directory || streamingExtensions.contains((path as NSString).pathExtension.lowercased()) {
+        if let guest, guest.port > 0, streamingExtensions.contains((path as NSString).pathExtension.lowercased()) {
             guard let ticket = guest.preview.url(workspace: workspace.id, paths: [path]) else {
                 throw FileExplorerError.providerUnavailable
             }
-            let url = try await DevKitGuestFiles.resolveTicket(ticket, remote: remote, filesOnly: !entry.directory)
+            let url = try await DevKitGuestFiles.resolveTicket(ticket, remote: remote, filesOnly: true)
             guard active(), !previews.focusExisting(workspace, pane: pane, origin: origin, path: path) else { return }
             guard let browser = DevKitPreviewPlacement(workspace, from: pane).browser(url) else {
                 throw FileExplorerError.providerUnavailable
@@ -238,7 +250,6 @@ enum DevKitRemotePreview {
             workspace.setPanelCustomTitle(panelId: id, title: (path as NSString).lastPathComponent,
                 propagateToRemoteTmux: false, propagateToCloud: false)
         } else {
-            guard !entry.directory else { throw FileExplorerError.providerUnavailable }
             let download: any RemoteFileExplorerProvider
             if let guest { download = DevKitGuestPreviewProvider(guest: guest, remote: remote, ssh: provider) }
             else { download = provider }
