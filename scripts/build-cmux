@@ -17,7 +17,7 @@ while IFS= read -r src; do
   done
   sources+=("$src")
   stamps+=("$repo/.git/devkit-nav-${src//\//_}.sha256")
-done < <(sed -n 's|^--- a/||p' "$nav_patch" "$root/native-click/container-groups.patch" "$root/native-click/file-navigation.patch" "$root/native-click/sidebar-tools.patch" "$root/native-click/right-sidebar-tools.patch" "$root/native-click/ssh-wake-reconnect.patch" "$root/native-click/guest-download.patch" "$root/native-click/markdown-file-preview.patch" "$root/native-click/html-file-preview.patch" "$root/native-click/remote-text-edit.patch" "$root/native-click/file-editor-vim.patch" "$root/native-click/vim-commands.patch" "$root/native-click/vimrc-host-click.patch" "$root/native-click/side-preview.patch" "$root/native-click/document-preview-first.patch" "$root/native-click/git-sidebar.patch" "$root/native-click/shibuki-interface.patch")
+done < <(sed -n 's|^--- a/||p' "$nav_patch" "$root/native-click/container-groups.patch" "$root/native-click/file-navigation.patch" "$root/native-click/sidebar-tools.patch" "$root/native-click/right-sidebar-tools.patch" "$root/native-click/ssh-wake-reconnect.patch" "$root/native-click/guest-download.patch" "$root/native-click/markdown-file-preview.patch" "$root/native-click/html-file-preview.patch" "$root/native-click/remote-text-edit.patch" "$root/native-click/file-editor-vim.patch" "$root/native-click/vim-commands.patch" "$root/native-click/vimrc-host-click.patch" "$root/native-click/side-preview.patch" "$root/native-click/document-preview-first.patch" "$root/native-click/git-sidebar.patch" "$root/native-click/shibuki-interface.patch" "$root/native-click/directory-preview.patch")
 case "${1:-}" in
   ""|--prepare-only) ;;
   --launch-built) exec "$root/scripts/open-built-cmux" ;;
@@ -88,11 +88,12 @@ git -C "$stage/patched" apply "$root/native-click/side-preview.patch"
 git -C "$stage/patched" apply "$root/native-click/document-preview-first.patch"
 git -C "$stage/patched" apply "$root/native-click/git-sidebar.patch"
 git -C "$stage/patched" apply "$root/native-click/shibuki-interface.patch"
+git -C "$stage/patched" apply "$root/native-click/directory-preview.patch"
 cat "$root/native-click/NmuxVimRCFile.swift" >> "$stage/patched/Packages/macOS/CmuxSettingsUI/Sources/CmuxSettingsUI/Sections/AppSection.swift"
 cat "$root/native-click/NmuxVimRCFile.swift" "$root/native-click/FileEditorVimRC.swift" "$root/native-click/FileEditorVim.swift" "$root/native-click/VimEditorHost.swift" >> "$stage/patched/Sources/Panels/FilePreviewTextEditor.swift"
 cat "$root/native-click/RemoteTextWriter.swift" >> "$stage/patched/Sources/FileExplorerStore.swift"
 cat "$root/native-click/HTMLFilePreview.swift" >> "$stage/patched/Sources/Panels/FilePreviewPanel.swift"
-cat "$root/native-click/TemporaryPreview.swift" "$root/native-click/WorkspaceNavigation.swift" "$root/native-click/ContainerGroups.swift" "$root/native-click/RemoteFiles.swift" "$root/native-click/GitSidebar.swift" >> "$stage/patched/Sources/WorkspacePresentationModeContentTopPaddingModifier.swift"
+cat "$root/native-click/TemporaryPreview.swift" "$root/native-click/WorkspaceNavigation.swift" "$root/native-click/ContainerGroups.swift" "$root/native-click/RemoteFiles.swift" "$root/native-click/DirectoryPreview.swift" "$root/native-click/GitSidebar.swift" >> "$stage/patched/Sources/WorkspacePresentationModeContentTopPaddingModifier.swift"
 cat "$root/native-click/WorkspacePathPreview.swift" >> "$stage/patched/${sources[0]}"
 cat "$root/native-click/TerminalGridPath.swift" >> "$stage/patched/${sources[1]}"
 cat "$root/native-click/GitGraphPreview.swift" >> "$stage/patched/Sources/CmuxConfigExecutor.swift"

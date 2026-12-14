@@ -13,7 +13,9 @@ enum TerminalGridPath {
         let end = line[index...].firstIndex(where: separators.contains) ?? line.endIndex
         guard start != line.startIndex || end != line.endIndex else { return originals }
         let extra = resolver.tokens(in: String(line[start..<end]), column: line.distance(from: start, to: index))
-        return originals + extra.filter { $0.contains("/") && !originals.contains($0) }
+        let quoted = start > line.startIndex && end < line.endIndex
+            && line[line.index(before: start)] == "「" && line[end] == "」"
+        return originals + extra.filter { (quoted || $0.contains("/")) && !originals.contains($0) }
     }
 
     /// The pointer is in Ghostty's logical points, measured from the top left.
@@ -129,8 +131,12 @@ enum TerminalGridPath {
         let hit = line.index(line.startIndex, offsetBy: column)
         let token = String(line[..<hit].reversed().prefix(while: pathByte).reversed())
             + line[hit...].prefix(while: pathByte)
-        guard token.contains("/"), extensions.contains((String(token) as NSString).pathExtension.lowercased()) else {
-            return singleRow
+        guard token.contains("/") else { return singleRow }
+        if !token.hasSuffix("/") && !extensions.contains((token as NSString).pathExtension.lowercased()) {
+            // Directories often have no suffix. Require a path on the first row
+            // so a fresh absolute path doesn't consume an unrelated line above it.
+            let head = String(trimPadding(firstRow).reversed().prefix(while: pathByte).reversed())
+            guard head.contains("/"), token.hasPrefix(head), token.count > head.count else { return singleRow }
         }
         return (line, column)
     }

@@ -89,6 +89,8 @@ final class DevKitPreviews: ObservableObject {
     private var owners: [UUID: UUID] = [:]
 
     func directory(for panel: UUID, in workspace: Workspace) -> String? {
+        if let directory = (workspace.panels[panel] as? RightSidebarToolPanel)?.directory,
+           directory.matches(workspace, panel: panel) { return directory.path }
         guard owners[panel] == workspace.id, let path = files[panel]?.path, path.hasPrefix("/") else { return nil }
         return (path as NSString).deletingLastPathComponent
     }

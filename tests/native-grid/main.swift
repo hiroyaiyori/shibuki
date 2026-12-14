@@ -53,7 +53,7 @@ func checkHerdr(_ rows: [String], row: Int, cell: Int, expected: String, paneWid
     guard let hit = TerminalGridPath.join(before: before, after: after, glyph: String(text[i]),
                                            cellColumn: divider.count + cell, columns: divider.count + paneWidth)
     else { fatalError("Missing herdr hit") }
-    let paths = resolver.candidates(tokens: resolver.tokens(in: hit.line, column: hit.column),
+    let paths = resolver.candidates(tokens: TerminalGridPath.tokens(in: hit.line, column: hit.column),
                                     workingDirectory: "/app", homeDirectory: nil, remoteHost: "test")
     precondition(paths.first == expected, "Wrong herdr hit: \(paths)")
     checked += 1
@@ -95,6 +95,22 @@ for (row, fragment) in [pdfStart, pdfEnd].enumerated() {
                    expected: pdfStart + pdfEnd, paneWidth: framedWidth + 2)
     }
 }
+// A directory is identified by the filesystem, with or without a trailing slash.
+for suffix in ["oks/", "oks", "oks.v2", "oks/nested"] {
+    let rows = [framed(""), framed(pdfStart), framed(suffix), framed("")]
+    for (row, fragment) in [pdfStart, suffix].enumerated() {
+        for offset in 0..<fragment.count {
+            checkHerdr(rows, row: row + 1, cell: 2 + offset,
+                       expected: pdfStart + suffix, paneWidth: framedWidth + 2)
+        }
+    }
+}
+checkHerdr(["12345678", "/new-dir", ""], row: 1, cell: 2, expected: "/new-dir", paneWidth: 8)
+checkHerdr(["/end.pdf", "/new-dir", ""], row: 1, cell: 2, expected: "/new-dir", paneWidth: 8)
+checkHerdr(["tmp/repo", "rts", ""], row: 1, cell: 1, expected: "/app/tmp/reports", paneWidth: 8)
+let quoted = TerminalGridPath.tokens(in: "「docs」を参照", column: 2)
+precondition(quoted.first == "「docs」を参照" && quoted.contains("docs"))
+precondition(!TerminalGridPath.tokens(in: "説明、次へ。", column: 3).contains("次へ"))
 checkHerdr([framed("tmp/short"), framed("separate.pdf"), framed("")], row: 1, cell: 3,
            expected: "/app/separate.pdf", paneWidth: framedWidth + 2)
 check("  tmp/investigate/", token: "tmp/investigate/", column: 2, row: 1)

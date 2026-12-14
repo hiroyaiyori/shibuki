@@ -464,6 +464,7 @@ private struct DevKitRightFileSlot: View {
     let guest: DevKitContainerTarget?
     let isPresented: Bool
     let showsGit: Bool
+    let selectedDirectory: String?
     @State private var query = ""
     @State private var root: String?
 
@@ -471,6 +472,11 @@ private struct DevKitRightFileSlot: View {
         if isPresented {
             DevKitRemoteFiles(workspace: workspace, remote: remote, guest: guest, root: $root, query: $query, showsGit: showsGit)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .onChange(of: selectedDirectory, initial: true) { _, path in
+                    guard let path else { return }
+                    query = ""
+                    root = path
+                }
         }
     }
 }
@@ -495,10 +501,15 @@ struct DevKitRightSidebarTools<OtherTool: View>: View {
         let pane = (DevKitPreviewPlacement.origin(of: panel, in: workspace) ?? workspace.bonsplitController.focusedPaneId)?.id.uuidString ?? ""
         let fileContext = [workspace.id.uuidString, pane, remote?.destination ?? "", remote?.port.map(String.init) ?? "",
                            remote?.identityFile ?? "", guest?.container ?? "", guest?.session ?? ""] + (remote?.sshOptions ?? [])
+        let selectedDirectory = (panel as? RightSidebarToolPanel).flatMap { tab -> String? in
+            guard let directory = tab.directory, directory.matches(workspace, panel: tab.id) else { return nil }
+            return directory.path
+        }
         let gitSelected = state.mode == .git
         let fileSelected = state.mode == .files && (remote == nil || remote?.transport == .ssh)
         VStack(alignment: .leading, spacing: 0) {
-            DevKitRightFileSlot(workspace: workspace, remote: remote, guest: guest, isPresented: (fileSelected || gitSelected) && state.isVisible, showsGit: gitSelected)
+            DevKitRightFileSlot(workspace: workspace, remote: remote, guest: guest, isPresented: (fileSelected || gitSelected) && state.isVisible, showsGit: gitSelected,
+                                selectedDirectory: selectedDirectory)
                 .id(fileContext)
             if !fileSelected && !gitSelected {
                 otherTool().frame(maxWidth: .infinity, maxHeight: .infinity)
